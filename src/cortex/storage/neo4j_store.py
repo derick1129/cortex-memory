@@ -580,7 +580,10 @@ class Neo4jGraphStore:
                     "UNWIND $items AS item\n"
                     f"MATCH (n:{label})\n"
                     "WHERE elementId(n) = item.element_id\n"
-                    "  AND ((n.id IS NULL AND item.expected_id IS NULL) OR n.id = item.expected_id)\n"
+                    # The dependent SET acquires the node write lock before the snapshot check.
+                    "SET n.embedding_model = n.embedding_model\n"
+                    "WITH n, item\n"
+                    "WHERE ((n.id IS NULL AND item.expected_id IS NULL) OR n.id = item.expected_id)\n"
                     "  AND ALL(k IN $text_field_keys WHERE\n"
                     "      (n[k] IS NULL AND item.expected_fields[k] IS NULL)\n"
                     "      OR n[k] = item.expected_fields[k]\n"
