@@ -16,6 +16,7 @@ from cortex.core.models import (
     ReconciliationAction,
     ReconciliationInstruction,
 )
+from cortex.engine.embeddings import Embedder
 from cortex.engine.reflection import (
     DEFAULT_REFLECTION_TIMEOUT_SECONDS,
     REFLECTION_SYSTEM_PROMPT,
@@ -86,12 +87,14 @@ class ConsolidationDaemon:
         neo4j_store: Neo4jGraphStore,
         config: Optional[CortexConfig] = None,
         reflection_provider: Optional[ReflectionProvider] = None,
+        embedder: Optional[Embedder] = None,
         reflection_timeout: float = DEFAULT_REFLECTION_TIMEOUT_SECONDS,
         store_timeout: float = DEFAULT_STORE_TIMEOUT_SECONDS,
     ) -> None:
         self.pg = postgres_store
         self.neo4j = neo4j_store
         self.config = config or CortexConfig()
+        self.embedder: Optional[Embedder] = embedder
         self.reflection_timeout = _validate_timeout(reflection_timeout, "reflection_timeout")
         self.store_timeout = _validate_timeout(store_timeout, "store_timeout")
         if reflection_provider is not None:
@@ -179,8 +182,19 @@ class ConsolidationDaemon:
                 else:
                     validated = self._build_structural_reconciliations(pending_episodes)
 
+                if self.embedder is not None:
+                    apply_coro = self.neo4j.apply_episode_reconciliations(
+                        pending_episodes,
+                        validated,
+                        embedder=self.embedder,
+                    )
+                else:
+                    apply_coro = self.neo4j.apply_episode_reconciliations(
+                        pending_episodes,
+                        validated,
+                    )
                 graph_mutations = await asyncio.wait_for(
-                    self.neo4j.apply_episode_reconciliations(pending_episodes, validated),
+                    apply_coro,
                     timeout=self.store_timeout,
                 )
                 counts = dict(graph_mutations)

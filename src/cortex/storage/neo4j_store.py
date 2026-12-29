@@ -36,6 +36,7 @@ CORTEX_VECTOR_INDEXES: tuple[tuple[str, str], ...] = (
     (ENTITY_VECTOR_INDEX, "CodeEntity"),
     (DECISION_VECTOR_INDEX, "ArchitecturalDecision"),
 )
+INDEXED_NODE_LABELS: frozenset[str] = frozenset(label for _, label in CORTEX_VECTOR_INDEXES)
 VECTOR_INDEX_PROPERTY = "embedding"
 VECTOR_MODEL_PROPERTY = "embedding_model"
 VECTOR_SIMILARITY_FUNCTION = "cosine"
@@ -432,6 +433,64 @@ def _validate_properties_map(props: Dict[str, Any]) -> Dict[str, Any]:
         if key in RESERVED_GRAPH_PROPERTIES:
             raise ValueError(f"Reserved graph property name is not allowed: {key}")
     return dict(props)
+
+
+def _validate_reconciliation_embedder(embedder: Embedder, expected_dim: int) -> str:
+    model_name = getattr(embedder, "model_name", "")
+    if not isinstance(model_name, str) or not model_name.strip():
+        raise ValueError("embedder.model_name must be a non-empty string.")
+    model_name = model_name.strip()
+
+    embedder_dim = _validate_positive_int(getattr(embedder, "dimension", None), "embedder.dimension")
+    if embedder_dim != expected_dim:
+        raise EmbeddingDimensionError(
+            f"Embedder dimension mismatch for model '{model_name}': "
+            f"store expects {expected_dim}, embedder produces {embedder_dim}."
+        )
+    return model_name
+
+
+def _build_embedding_field_projection(alias: str = "n") -> str:
+    return ",\n".join(f"        {field}: {alias}.{field}" for field in EMBEDDING_TEXT_FIELDS)
+
+
+def _normalize_text_fields(raw_fields: Any, text_field_keys: Sequence[str]) -> Dict[str, Any]:
+    mapping = raw_fields if isinstance(raw_fields, Mapping) else {}
+    return {k: mapping.get(k) for k in text_field_keys}
+
+
+def _record_touched_node(
+    touched_nodes: Dict[str, Dict[str, Any]],
+    record: Mapping[str, Any],
+    text_field_keys: Sequence[str],
+    *,
+    id_key: str,
+) -> None:
+    element_id = record.get("element_id")
+    if not isinstance(element_id, str) or not element_id:
+        raise RuntimeError("Missing element_id for mutated node in embedding transaction.")
+    node_id = record.get(id_key)
+    new_labels = [str(lbl) for lbl in (record.get("new_labels") or [])]
+    new_fields = _normalize_text_fields(record.get("new_fields"), text_field_keys)
+    existing = touched_nodes.get(element_id)
+    if existing is None:
+        prev_labels = [str(lbl) for lbl in (record.get("prev_labels") or [])]
+        prev_fields = _normalize_text_fields(record.get("prev_fields"), text_field_keys)
+        touched_nodes[element_id] = {
+            "element_id": element_id,
+            "node_id": node_id,
+            "initial_labels": prev_labels,
+            "initial_fields": prev_fields,
+            "initial_model": record.get("prev_embedding_model"),
+            "initial_has_embedding": bool(record.get("prev_has_embedding", False)),
+            "initial_embedding_dim": record.get("prev_embedding_dim"),
+            "latest_labels": new_labels,
+            "latest_fields": new_fields,
+        }
+    else:
+        existing["node_id"] = node_id
+        existing["latest_labels"] = new_labels
+        existing["latest_fields"] = new_fields
 
 
 class Neo4jGraphStore:
@@ -1024,10 +1083,15 @@ class Neo4jGraphStore:
         self,
         episodes: Sequence[EpisodicEvent],
         results: Sequence[EpisodeReconciliation],
+        *,
+        embedder: Optional[Embedder] = None,
     ) -> Dict[str, int]:
         """Apply a complete batch of episode reconciliations and receipts in a single atomic transaction."""
         assert self._driver is not None, "Neo4j driver is not connected."
         counts = {"added": 0, "updated": 0, "invalidated": 0, "noop": 0}
+        embedder_model_name: Optional[str] = None
+        if embedder is not None:
+            embedder_model_name = _validate_reconciliation_embedder(embedder, self.embedding_dim)
         if not episodes and not results:
             return counts
 
@@ -1057,7 +1121,15 @@ class Neo4jGraphStore:
             for inst_index, raw_inst in enumerate(rec.instructions):
                 inst = ReconciliationInstruction.model_validate(raw_inst.model_dump())
                 if inst.node_data is not None:
-                    _validate_properties_map(inst.node_data.properties)
+                    node_props = _validate_properties_map(inst.node_data.properties)
+                    if VECTOR_MODEL_PROPERTY in node_props:
+                        raise ValueError(
+                            f"Reserved graph property name is not allowed: {VECTOR_MODEL_PROPERTY}"
+                        )
+                    if embedder is not None and inst.node_data.embedding is not None:
+                        raise ValueError(
+                            "Model-supplied node embeddings are not accepted when an embedder is configured."
+                        )
                     invalid_labels = [
                         lbl for lbl in inst.node_data.labels if lbl not in ALLOWED_NODE_LABELS
                     ]
@@ -1086,10 +1158,13 @@ class Neo4jGraphStore:
 
         recorded_at = datetime.now(timezone.utc).isoformat()
         episode_id_strings = [str(eid) for eid in expected_ids]
+        text_field_keys = list(EMBEDDING_TEXT_FIELDS)
+        field_projection = _build_embedding_field_projection("n")
 
         @unit_of_work(timeout=self.tx_timeout)
         async def _apply_batch(tx: Any) -> Dict[str, int]:
             tx_counts = {"added": 0, "updated": 0, "invalidated": 0, "noop": 0}
+            touched_nodes: Dict[str, Dict[str, Any]] = {}
 
             # Serialize all DEPENDS_ON mutations across concurrent writer transactions.
             # Acquiring this exclusive write lock before reading existing receipts or edges
@@ -1140,23 +1215,57 @@ class Neo4jGraphStore:
                             "recorded_at": recorded_at,
                             "properties": props,
                         }
-                        embedding_clause = ""
-                        if node.embedding is not None:
-                            embedding_clause = ",\n    n.embedding = $embedding"
-                            params["embedding"] = list(node.embedding)
                         extra_labels = [lbl for lbl in node.labels[1:] if lbl != primary_label]
                         extra_label_clause = (
                             f"\nSET n:{':'.join(dict.fromkeys(extra_labels))}" if extra_labels else ""
                         )
-                        cypher = (
-                            f"MERGE (n:{primary_label} {{id: $id}})\n"
-                            "ON CREATE SET n.valid_from = $event_time, n.valid_to = NULL\n"
-                            "SET n.name = $name,\n"
-                            f"    n.recorded_at = $recorded_at{embedding_clause}\n"
-                            f"SET n += $properties{extra_label_clause}\n"
-                            "RETURN n.id AS id"
-                        )
-                        await tx.run(cypher, **params)
+                        if embedder is not None:
+                            cypher = (
+                                f"MERGE (n:{primary_label} {{id: $id}})\n"
+                                "ON CREATE SET n.valid_from = $event_time, n.valid_to = NULL\n"
+                                "ON MATCH SET n.recorded_at = $recorded_at\n"
+                                "WITH n,\n"
+                                "     labels(n) AS prev_labels,\n"
+                                "     n.embedding_model AS prev_embedding_model,\n"
+                                "     n.embedding IS NOT NULL AS prev_has_embedding,\n"
+                                "     CASE WHEN n.embedding IS NOT NULL THEN size(n.embedding) ELSE NULL END AS prev_embedding_dim,\n"
+                                "     {\n"
+                                f"{field_projection}\n"
+                                "     } AS prev_fields\n"
+                                "SET n.name = $name,\n"
+                                "    n.recorded_at = $recorded_at\n"
+                                f"SET n += $properties{extra_label_clause}\n"
+                                "RETURN elementId(n) AS element_id,\n"
+                                "       n.id AS id,\n"
+                                "       prev_labels,\n"
+                                "       prev_fields,\n"
+                                "       prev_embedding_model,\n"
+                                "       prev_has_embedding,\n"
+                                "       prev_embedding_dim,\n"
+                                "       labels(n) AS new_labels,\n"
+                                "       {\n"
+                                f"{field_projection}\n"
+                                "       } AS new_fields"
+                            )
+                            res = await tx.run(cypher, **params)
+                            record = await res.single()
+                            if record is None:
+                                raise RuntimeError(f"Node mutation returned no record for ADD: {node_id}")
+                            _record_touched_node(touched_nodes, record, text_field_keys, id_key="id")
+                        else:
+                            embedding_clause = ""
+                            if node.embedding is not None:
+                                embedding_clause = ",\n    n.embedding = $embedding"
+                                params["embedding"] = list(node.embedding)
+                            cypher = (
+                                f"MERGE (n:{primary_label} {{id: $id}})\n"
+                                "ON CREATE SET n.valid_from = $event_time, n.valid_to = NULL\n"
+                                "SET n.name = $name,\n"
+                                f"    n.recorded_at = $recorded_at{embedding_clause}\n"
+                                f"SET n += $properties{extra_label_clause}\n"
+                                "RETURN n.id AS id"
+                            )
+                            await tx.run(cypher, **params)
                         tx_counts["added"] += 1
                         continue
 
@@ -1165,29 +1274,63 @@ class Neo4jGraphStore:
                         node = inst.node_data
                         props = _validate_properties_map(node.properties)
                         label_clause = f":{node.labels[0]}" if node.labels else ""
-                        set_lines = ["SET n.recorded_at = $recorded_at"]
                         params = {
                             "id": node.id,
                             "recorded_at": recorded_at,
                             "properties": props,
                         }
                         if node.name.strip():
-                            set_lines.append("    n.name = $name")
                             params["name"] = node.name
-                        if node.embedding is not None:
-                            set_lines.append("    n.embedding = $embedding")
-                            params["embedding"] = list(node.embedding)
-                        set_block = ",\n".join(set_lines)
-                        cypher = (
-                            f"MATCH (n{label_clause} {{id: $id}})\n"
-                            f"{set_block}\n"
-                            "SET n += $properties\n"
-                            "RETURN n.id AS node_id"
-                        )
-                        res = await tx.run(cypher, **params)
-                        record = await res.single()
-                        if record is None:
-                            raise MissingGraphEndpointError(f"Node not found for UPDATE: {node.id}")
+                        if embedder is not None:
+                            name_set_clause = "SET n.name = $name\n" if node.name.strip() else ""
+                            cypher = (
+                                f"MATCH (n{label_clause} {{id: $id}})\n"
+                                "SET n.recorded_at = $recorded_at\n"
+                                "WITH n,\n"
+                                "     labels(n) AS prev_labels,\n"
+                                "     n.embedding_model AS prev_embedding_model,\n"
+                                "     n.embedding IS NOT NULL AS prev_has_embedding,\n"
+                                "     CASE WHEN n.embedding IS NOT NULL THEN size(n.embedding) ELSE NULL END AS prev_embedding_dim,\n"
+                                "     {\n"
+                                f"{field_projection}\n"
+                                "     } AS prev_fields\n"
+                                f"{name_set_clause}"
+                                "SET n += $properties\n"
+                                "RETURN elementId(n) AS element_id,\n"
+                                "       n.id AS node_id,\n"
+                                "       prev_labels,\n"
+                                "       prev_fields,\n"
+                                "       prev_embedding_model,\n"
+                                "       prev_has_embedding,\n"
+                                "       prev_embedding_dim,\n"
+                                "       labels(n) AS new_labels,\n"
+                                "       {\n"
+                                f"{field_projection}\n"
+                                "       } AS new_fields"
+                            )
+                            res = await tx.run(cypher, **params)
+                            record = await res.single()
+                            if record is None:
+                                raise MissingGraphEndpointError(f"Node not found for UPDATE: {node.id}")
+                            _record_touched_node(touched_nodes, record, text_field_keys, id_key="node_id")
+                        else:
+                            set_lines = ["SET n.recorded_at = $recorded_at"]
+                            if node.name.strip():
+                                set_lines.append("    n.name = $name")
+                            if node.embedding is not None:
+                                set_lines.append("    n.embedding = $embedding")
+                                params["embedding"] = list(node.embedding)
+                            set_block = ",\n".join(set_lines)
+                            cypher = (
+                                f"MATCH (n{label_clause} {{id: $id}})\n"
+                                f"{set_block}\n"
+                                "SET n += $properties\n"
+                                "RETURN n.id AS node_id"
+                            )
+                            res = await tx.run(cypher, **params)
+                            record = await res.single()
+                            if record is None:
+                                raise MissingGraphEndpointError(f"Node not found for UPDATE: {node.id}")
                         tx_counts["updated"] += 1
                         continue
 
@@ -1350,6 +1493,74 @@ class Neo4jGraphStore:
                     record = await res.single()
                     tx_counts["invalidated"] += int(record["updated_count"] if record else 0)
                     continue
+
+            # Embed and persist vectors for mutated indexed nodes inside the receipt transaction.
+            if embedder is not None and touched_nodes:
+                assert embedder_model_name is not None
+                embed_targets: List[Tuple[str, str]] = []
+                for entry in touched_nodes.values():
+                    latest_labels = entry["latest_labels"]
+                    if not any(lbl in INDEXED_NODE_LABELS for lbl in latest_labels):
+                        continue
+                    node_id = entry["node_id"]
+                    node_id_str = None if node_id is None else str(node_id)
+                    latest_text = build_node_embedding_text(
+                        latest_labels,
+                        entry["latest_fields"],
+                        node_id=node_id_str,
+                    )
+                    initial_labels = entry["initial_labels"]
+                    initial_is_indexed = any(lbl in INDEXED_NODE_LABELS for lbl in initial_labels)
+                    has_fresh_embedding = (
+                        initial_is_indexed
+                        and entry["initial_has_embedding"]
+                        and entry["initial_model"] == embedder_model_name
+                        and entry["initial_embedding_dim"] == self.embedding_dim
+                    )
+                    if has_fresh_embedding:
+                        initial_text = build_node_embedding_text(
+                            initial_labels,
+                            entry["initial_fields"],
+                            node_id=node_id_str,
+                        )
+                        if latest_text == initial_text:
+                            continue
+                    embed_targets.append((entry["element_id"], latest_text))
+
+                if embed_targets:
+                    raw_vectors = await embedder.embed([text for _, text in embed_targets])
+                    if len(raw_vectors) != len(embed_targets):
+                        raise ValueError(
+                            f"Embedder returned {len(raw_vectors)} vectors for {len(embed_targets)} nodes."
+                        )
+                    items = []
+                    for idx, ((element_id, _), raw_vector) in enumerate(
+                        zip(embed_targets, raw_vectors)
+                    ):
+                        vector = _validate_embedding_vector(
+                            raw_vector,
+                            self.embedding_dim,
+                            label=f"embedding[{idx}]",
+                        )
+                        items.append({"element_id": element_id, "embedding": vector})
+
+                    emb_res = await tx.run(
+                        "UNWIND $items AS item\n"
+                        "MATCH (n)\n"
+                        "WHERE elementId(n) = item.element_id\n"
+                        f"SET n.{VECTOR_INDEX_PROPERTY} = item.embedding,\n"
+                        f"    n.{VECTOR_MODEL_PROPERTY} = $embedding_model\n"
+                        "RETURN count(n) AS updated_count",
+                        items=items,
+                        embedding_model=embedder_model_name,
+                    )
+                    emb_record = await emb_res.single()
+                    updated_count = int(emb_record["updated_count"] if emb_record else 0)
+                    if updated_count != len(items):
+                        raise RuntimeError(
+                            f"Failed to persist embeddings for all mutated nodes: "
+                            f"expected {len(items)}, updated {updated_count}."
+                        )
 
             # Persist receipts atomically with graph effects, including NOOP and empty episodes.
             for episode in pending_episodes:
