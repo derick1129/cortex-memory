@@ -172,7 +172,6 @@ class DeterministicReflectionProvider:
         name_b: str,
         entity_c: str,
         name_c: str,
-        dimension: int = EMBEDDING_DIM,
     ) -> None:
         self.session_id = session_id
         self.entity_a = entity_a
@@ -181,7 +180,6 @@ class DeterministicReflectionProvider:
         self.name_b = name_b
         self.entity_c = entity_c
         self.name_c = name_c
-        self._dimension = dimension
         self.batches: list[list[UUID]] = []
         self.seen_event_ids: list[UUID] = []
         self.emitted_node_ids: set[str] = set()
@@ -229,7 +227,6 @@ class DeterministicReflectionProvider:
                                     name=self.name_a,
                                     labels=["CodeEntity"],
                                     properties={"description": f"Service module {self.name_a}"},
-                                    embedding=_basis_vector(0, self._dimension),
                                 ),
                                 reasoning=f"Add service entity {self.name_a}",
                             ),
@@ -275,7 +272,6 @@ class DeterministicReflectionProvider:
                                     name=self.name_c,
                                     labels=["CodeEntity"],
                                     properties={"description": f"Refactored dependency {self.name_c}"},
-                                    embedding=_basis_vector(0, self._dimension),
                                 ),
                                 reasoning=f"Add replacement dependency {self.name_c}",
                             ),
@@ -431,7 +427,6 @@ async def mcp_fixture():
         name_b=name_b,
         entity_c=entity_c,
         name_c=name_c,
-        dimension=EMBEDDING_DIM,
     )
     embedder = DeterministicEmbedder(
         primary_terms=(name_a, name_c, entity_a, entity_c, "refactor"),
