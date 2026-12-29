@@ -23,7 +23,9 @@ def create_cortex_mcp_server(
     cfg = config or CortexConfig()
 
     pg_store = PostgresEpisodicStore(cfg.postgres_url)
-    neo4j_store = Neo4jGraphStore(cfg.neo4j_uri, cfg.neo4j_user, cfg.neo4j_password)
+    neo4j_store = Neo4jGraphStore(
+        cfg.neo4j_uri, cfg.neo4j_user, cfg.neo4j_password, embedding_dim=cfg.embedding_dimension,
+    )
     wm_manager = WorkingMemoryManager(cfg)
     daemon = ConsolidationDaemon(
         pg_store,
@@ -31,7 +33,17 @@ def create_cortex_mcp_server(
         cfg,
         reflection_provider=reflection_provider,
     )
-    budgeter = TokenBudgeter(cfg.context_budget_ceiling)
+    schema_lock = asyncio.Lock()
+    schema_ready = False
+
+    async def _prepare_consolidation() -> None:
+        nonlocal schema_ready
+        async with schema_lock:
+            await pg_store.connect()
+            await neo4j_store.connect()
+            if not schema_ready:
+                await neo4j_store.initialize_schema()
+                schema_ready = True
 
     async def _run_worker_cycle(limit: int = 25) -> int:
         return await daemon.run_cycle(limit=limit)
@@ -40,25 +52,28 @@ def create_cortex_mcp_server(
 
     @asynccontextmanager
     async def lifespan(_app: FastMCP) -> AsyncIterator[None]:
+        nonlocal schema_ready
         worker_task: Optional[asyncio.Task[None]] = None
         try:
             if daemon.reflection_provider is not None:
-                await pg_store.connect()
-                await neo4j_store.connect()
+                await _prepare_consolidation()
                 worker_task = asyncio.create_task(
                     worker.serve(),
                     name="cortex-consolidation-worker",
                 )
             yield
         finally:
-            if worker_task is not None:
-                worker_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await worker_task
             try:
-                await pg_store.disconnect()
+                if worker_task is not None:
+                    worker_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await worker_task
             finally:
-                await neo4j_store.disconnect()
+                schema_ready = False
+                try:
+                    await pg_store.disconnect()
+                finally:
+                    await neo4j_store.disconnect()
 
     mcp = FastMCP("cortex-memory", lifespan=lifespan)
 
@@ -154,13 +169,13 @@ def create_cortex_mcp_server(
         session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Manually forces background sleep-cycle consolidation."""
-        await pg_store.connect()
-        await neo4j_store.connect()
-        if session_id is not None:
-            count = await daemon.run_cycle(limit=limit, session_id=session_id)
-        else:
-            count = await daemon.run_cycle(limit=limit)
-        return {"consolidated_count": count}
+        await _prepare_consolidation()
+        result = await daemon.consolidate_batch(limit=limit, session_id=session_id)
+        return {
+            "consolidated_count": result.events_consolidated,
+            "events_consolidated": result.events_consolidated,
+            "graph_mutations": result.graph_mutations,
+        }
 
     return mcp
 

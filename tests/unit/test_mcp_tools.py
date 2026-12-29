@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from cortex.config import CortexConfig
+from cortex.engine.consolidation_daemon import ConsolidationResult
 from cortex.mcp.server import create_cortex_mcp_server
 
 
@@ -96,10 +97,11 @@ async def test_mcp_force_consolidation():
 
     with patch("cortex.storage.postgres_store.PostgresEpisodicStore.connect", new_callable=AsyncMock), \
          patch("cortex.storage.neo4j_store.Neo4jGraphStore.connect", new_callable=AsyncMock), \
-         patch("cortex.engine.consolidation_daemon.ConsolidationDaemon.run_cycle", new_callable=AsyncMock, return_value=5) as mock_run:
+         patch("cortex.storage.neo4j_store.Neo4jGraphStore.initialize_schema", new_callable=AsyncMock), \
+         patch("cortex.engine.consolidation_daemon.ConsolidationDaemon.consolidate_batch", new_callable=AsyncMock, return_value=ConsolidationResult(5, {"added": 1})) as mock_run:
         res = await tool.run({"limit": 25})
-        assert res["consolidated_count"] == 5
-        mock_run.assert_awaited_once_with(limit=25)
+        assert res == {"consolidated_count": 5, "events_consolidated": 5, "graph_mutations": {"added": 1}}
+        mock_run.assert_awaited_once_with(limit=25, session_id=None)
 
 
 @pytest.mark.asyncio
@@ -109,9 +111,10 @@ async def test_mcp_force_consolidation_honors_session_filter():
 
     with patch("cortex.storage.postgres_store.PostgresEpisodicStore.connect", new_callable=AsyncMock), \
          patch("cortex.storage.neo4j_store.Neo4jGraphStore.connect", new_callable=AsyncMock), \
-         patch("cortex.engine.consolidation_daemon.ConsolidationDaemon.run_cycle", new_callable=AsyncMock, return_value=3) as mock_run:
+         patch("cortex.storage.neo4j_store.Neo4jGraphStore.initialize_schema", new_callable=AsyncMock), \
+         patch("cortex.engine.consolidation_daemon.ConsolidationDaemon.consolidate_batch", new_callable=AsyncMock, return_value=ConsolidationResult(3, {"added": 1})) as mock_run:
         res = await tool.run({"limit": 10, "session_id": "sess_a"})
-        assert res["consolidated_count"] == 3
+        assert res == {"consolidated_count": 3, "events_consolidated": 3, "graph_mutations": {"added": 1}}
         mock_run.assert_awaited_once_with(limit=10, session_id="sess_a")
 
 
@@ -175,6 +178,7 @@ async def test_mcp_lifespan_starts_and_cancels_worker_before_store_disconnect():
          patch("cortex.storage.neo4j_store.Neo4jGraphStore.connect", side_effect=fake_neo4j_connect), \
          patch("cortex.storage.postgres_store.PostgresEpisodicStore.disconnect", side_effect=fake_pg_disconnect), \
          patch("cortex.storage.neo4j_store.Neo4jGraphStore.disconnect", side_effect=fake_neo4j_disconnect), \
+         patch("cortex.storage.neo4j_store.Neo4jGraphStore.initialize_schema", new_callable=AsyncMock), \
          patch("cortex.engine.consolidation_worker.ConsolidationWorker.serve", side_effect=fake_serve):
         async with server.settings.lifespan(server):
             await asyncio.wait_for(worker_started.wait(), timeout=1.0)
@@ -240,6 +244,7 @@ async def test_mcp_lifespan_enables_worker_with_configured_anthropic_provider():
          patch("cortex.storage.neo4j_store.Neo4jGraphStore.connect", new_callable=AsyncMock), \
          patch("cortex.storage.postgres_store.PostgresEpisodicStore.disconnect", new_callable=AsyncMock), \
          patch("cortex.storage.neo4j_store.Neo4jGraphStore.disconnect", new_callable=AsyncMock), \
+         patch("cortex.storage.neo4j_store.Neo4jGraphStore.initialize_schema", new_callable=AsyncMock), \
          patch("cortex.engine.consolidation_worker.ConsolidationWorker.serve", side_effect=fake_serve):
         async with server.settings.lifespan(server):
             await asyncio.wait_for(worker_started.wait(), timeout=1.0)
