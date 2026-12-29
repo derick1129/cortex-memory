@@ -259,7 +259,8 @@ class DeterministicReflectionProvider:
                 continue
 
             if step == "refactor_to_ac":
-                self.emitted_node_ids.add(self.entity_c)
+                decision_id = f"decision:{ep.event_id}"
+                self.emitted_node_ids.update((self.entity_c, decision_id))
                 reconciliations.append(
                     EpisodeReconciliation(
                         event_id=ep.event_id,
@@ -274,6 +275,20 @@ class DeterministicReflectionProvider:
                                     properties={"description": f"Refactored dependency {self.name_c}"},
                                 ),
                                 reasoning=f"Add replacement dependency {self.name_c}",
+                            ),
+                            ReconciliationInstruction(
+                                action=ReconciliationAction.ADD,
+                                target_type="NODE",
+                                node_data=GraphNode(
+                                    id=decision_id,
+                                    name="Refactor adapter decision",
+                                    labels=["ArchitecturalDecision"],
+                                    properties={
+                                        "content": "Use the modern adapter for all new calls.",
+                                        "rationale": "The legacy adapter no longer supports retries.",
+                                    },
+                                ),
+                                reasoning="Preserve the migration decision for semantic recall.",
                             ),
                             ReconciliationInstruction(
                                 action=ReconciliationAction.DELETE,
@@ -642,6 +657,8 @@ async def test_record_event_is_automatically_recalled(mcp_fixture: _FixtureConte
             },
         )
         assert fx.name_c in live_recall
+        assert "Use the modern adapter for all new calls." in live_recall
+        assert "The legacy adapter no longer supports retries." in live_recall
         assert failure_error in live_recall
         assert failure_remedy in live_recall
         assert scratchpad_goal in live_recall

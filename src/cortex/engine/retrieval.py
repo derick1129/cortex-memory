@@ -276,6 +276,16 @@ class _CandidateRecord:
         self.modalities.add(modality)
         if not self.labels:
             self.labels = labels
+        properties = hit.get("properties")
+        if isinstance(properties, dict):
+            hit = {
+                **hit,
+                **{
+                    key: properties[key]
+                    for key in ("status", "description", "content", "summary", "decision", "rationale")
+                    if key in properties and hit.get(key) in (None, "")
+                },
+            }
         for key, value in hit.items():
             if value is None:
                 continue
@@ -345,9 +355,12 @@ def _format_node_line(record: _CandidateRecord) -> str:
     if details:
         line += f" ({', '.join(details)})"
 
-    body = _extract_first_text(data, ("description", "content", "summary"))
+    body = _extract_first_text(data, ("content", "decision", "description", "summary"))
     if body and body != name:
         line += f": {body}"
+    rationale = _clean_text(data.get("rationale"))
+    if rationale and rationale not in {body, name}:
+        line += f" (Rationale: {rationale})"
     return line
 
 

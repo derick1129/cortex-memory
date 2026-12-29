@@ -133,8 +133,12 @@ async def test_query_fuses_modalities():
                 "name": "Use HTTP-only session cookies",
                 "labels": ["ArchitecturalDecision"],
                 "score": 0.70,
-                "status": "ACTIVE",
-                "description": "Avoid storing tokens in localStorage.",
+                "properties": {
+                    "name": "This property cannot shadow the result name",
+                    "status": "ACTIVE",
+                    "content": "Avoid storing tokens in localStorage.",
+                    "rationale": "Keep session credentials out of client scripts.",
+                },
             },
         ]
     )
@@ -215,6 +219,9 @@ async def test_query_fuses_modalities():
     assert f"### {SECTION_DECISIONS}" in result
     assert "Use HTTP-only session cookies" in result
     assert "Avoid storing tokens in localStorage." in result
+    assert "status ACTIVE" in result
+    assert "Keep session credentials out of client scripts." in result
+    assert "This property cannot shadow the result name" not in result
     assert f"### {SECTION_DEPENDENCIES}" in result
     assert f"### {SECTION_EPISODIC}" in result
 
