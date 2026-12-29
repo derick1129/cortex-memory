@@ -126,6 +126,10 @@ uv run pytest
 
 Set `CORTEX_LLM_PROVIDER=anthropic`, `CORTEX_LLM_MODEL` to the model you want to use, and `CORTEX_LLM_API_KEY` before starting the MCP server. This opts in to sending recorded episode payloads, which can contain source code and tool output, to Anthropic. With reflection disabled, the manual consolidation tool can still record file and commit entities.
 
+### Upgrade existing vector indexes
+
+The first semantic query, manual consolidation, or startup with reflection enabled checks the two CortexMemory vector indexes. If their settings differ from the configured model, CortexMemory rebuilds those indexes and backfills missing or stale vectors while preserving graph facts. The default local model uses 384 dimensions and downloads its weights on first use if they are absent from the cache.
+
 ## Agent Integration (FastMCP)
 
 CortexMemory implements the **Model Context Protocol (MCP)**, connecting directly to **Claude Code**, **Cursor**, **Windsurf**, and **Antigravity**.

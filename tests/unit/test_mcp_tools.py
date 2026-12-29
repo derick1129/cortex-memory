@@ -104,7 +104,8 @@ async def test_mcp_query_memory_and_inspect_graph():
     await update_tool.run({"session_id": "sess_test", "active_goal": "Build Auth", "notes": "Use JWT"})
 
     ep_id = UUID("11111111-1111-1111-1111-111111111111")
-    with patch("cortex.storage.postgres_store.PostgresEpisodicStore.connect", new_callable=AsyncMock) as pg_connect, \
+    with patch("cortex.mcp.server._initialize_memory_schema", new_callable=AsyncMock), \
+         patch("cortex.storage.postgres_store.PostgresEpisodicStore.connect", new_callable=AsyncMock) as pg_connect, \
          patch("cortex.storage.neo4j_store.Neo4jGraphStore.connect", new_callable=AsyncMock) as neo4j_connect, \
          patch(
              "cortex.storage.neo4j_store.Neo4jGraphStore.vector_search",
@@ -263,7 +264,7 @@ async def test_mcp_force_consolidation():
 
     with patch("cortex.storage.postgres_store.PostgresEpisodicStore.connect", new_callable=AsyncMock), \
          patch("cortex.storage.neo4j_store.Neo4jGraphStore.connect", new_callable=AsyncMock), \
-         patch("cortex.storage.neo4j_store.Neo4jGraphStore.initialize_schema", new_callable=AsyncMock), \
+         patch("cortex.mcp.server._initialize_memory_schema", new_callable=AsyncMock), \
          patch("cortex.engine.consolidation_daemon.ConsolidationDaemon.consolidate_batch", new_callable=AsyncMock, return_value=ConsolidationResult(5, {"added": 1})) as mock_run:
         res = await tool.run({"limit": 25})
         assert res == {"consolidated_count": 5, "events_consolidated": 5, "graph_mutations": {"added": 1}}
@@ -277,7 +278,7 @@ async def test_mcp_force_consolidation_honors_session_filter():
 
     with patch("cortex.storage.postgres_store.PostgresEpisodicStore.connect", new_callable=AsyncMock), \
          patch("cortex.storage.neo4j_store.Neo4jGraphStore.connect", new_callable=AsyncMock), \
-         patch("cortex.storage.neo4j_store.Neo4jGraphStore.initialize_schema", new_callable=AsyncMock), \
+         patch("cortex.mcp.server._initialize_memory_schema", new_callable=AsyncMock), \
          patch("cortex.engine.consolidation_daemon.ConsolidationDaemon.consolidate_batch", new_callable=AsyncMock, return_value=ConsolidationResult(3, {"added": 1})) as mock_run:
         res = await tool.run({"limit": 10, "session_id": "sess_a"})
         assert res == {"consolidated_count": 3, "events_consolidated": 3, "graph_mutations": {"added": 1}}
@@ -344,7 +345,7 @@ async def test_mcp_lifespan_starts_and_cancels_worker_before_store_disconnect():
          patch("cortex.storage.neo4j_store.Neo4jGraphStore.connect", side_effect=fake_neo4j_connect), \
          patch("cortex.storage.postgres_store.PostgresEpisodicStore.disconnect", side_effect=fake_pg_disconnect), \
          patch("cortex.storage.neo4j_store.Neo4jGraphStore.disconnect", side_effect=fake_neo4j_disconnect), \
-         patch("cortex.storage.neo4j_store.Neo4jGraphStore.initialize_schema", new_callable=AsyncMock), \
+         patch("cortex.mcp.server._initialize_memory_schema", new_callable=AsyncMock), \
          patch("cortex.engine.consolidation_worker.ConsolidationWorker.serve", side_effect=fake_serve):
         async with server.settings.lifespan(server):
             await asyncio.wait_for(worker_started.wait(), timeout=1.0)
@@ -410,7 +411,7 @@ async def test_mcp_lifespan_enables_worker_with_configured_anthropic_provider():
          patch("cortex.storage.neo4j_store.Neo4jGraphStore.connect", new_callable=AsyncMock), \
          patch("cortex.storage.postgres_store.PostgresEpisodicStore.disconnect", new_callable=AsyncMock), \
          patch("cortex.storage.neo4j_store.Neo4jGraphStore.disconnect", new_callable=AsyncMock), \
-         patch("cortex.storage.neo4j_store.Neo4jGraphStore.initialize_schema", new_callable=AsyncMock), \
+         patch("cortex.mcp.server._initialize_memory_schema", new_callable=AsyncMock), \
          patch("cortex.engine.consolidation_worker.ConsolidationWorker.serve", side_effect=fake_serve):
         async with server.settings.lifespan(server):
             await asyncio.wait_for(worker_started.wait(), timeout=1.0)

@@ -3,6 +3,7 @@ import contextlib
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Dict, List, Optional
+import asyncpg
 from mcp.server.fastmcp import FastMCP
 
 from cortex.config import CortexConfig
@@ -14,7 +15,7 @@ from cortex.engine.embeddings import Embedder, build_embedder
 from cortex.engine.reflection import ReflectionProvider
 from cortex.engine.retrieval import DEFAULT_MAX_TOKENS, MemoryRetriever
 from cortex.engine.working_memory import WorkingMemoryManager
-from cortex.storage.neo4j_store import Neo4jGraphStore
+from cortex.storage.neo4j_store import Neo4jGraphStore, postgres_advisory_lock
 from cortex.storage.postgres_store import PostgresEpisodicStore
 
 
@@ -35,6 +36,18 @@ def _parse_temporal_point(temporal_point: Optional[str]) -> Optional[datetime]:
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         raise ValueError("temporal_point must include an explicit timezone offset.")
     return parsed.astimezone(timezone.utc)
+
+
+async def _initialize_memory_schema(
+    postgres_url: str, graph_store: Neo4jGraphStore, embedder: Embedder,
+) -> None:
+    connection = await asyncpg.connect(postgres_url, timeout=10)
+    try:
+        async with postgres_advisory_lock(connection):
+            await graph_store.initialize_schema()
+            await graph_store.backfill_embeddings(embedder)
+    finally:
+        await connection.close(timeout=10)
 
 
 def create_cortex_mcp_server(
@@ -63,17 +76,18 @@ def create_cortex_mcp_server(
         neo4j_store,
         cfg,
         reflection_provider=reflection_provider,
+        embedder=shared_embedder,
     )
     schema_lock = asyncio.Lock()
     schema_ready = False
 
-    async def _prepare_consolidation() -> None:
+    async def _prepare_memory_stores() -> None:
         nonlocal schema_ready
         async with schema_lock:
             await pg_store.connect()
             await neo4j_store.connect()
             if not schema_ready:
-                await neo4j_store.initialize_schema()
+                await _initialize_memory_schema(cfg.postgres_url, neo4j_store, shared_embedder)
                 schema_ready = True
 
     async def _run_worker_cycle(limit: int = 25) -> int:
@@ -87,7 +101,7 @@ def create_cortex_mcp_server(
         worker_task: Optional[asyncio.Task[None]] = None
         try:
             if daemon.reflection_provider is not None:
-                await _prepare_consolidation()
+                await _prepare_memory_stores()
                 worker_task = asyncio.create_task(
                     worker.serve(),
                     name="cortex-consolidation-worker",
@@ -188,10 +202,13 @@ def create_cortex_mcp_server(
         has_target = bool(target_entity and target_entity.strip())
         is_historical = parsed_temporal_point is not None
 
-        if (not is_historical and has_query) or has_target:
-            await neo4j_store.connect()
-        if has_query or has_target:
-            await pg_store.connect()
+        if not is_historical and has_query:
+            await _prepare_memory_stores()
+        else:
+            if has_target:
+                await neo4j_store.connect()
+            if has_query or has_target:
+                await pg_store.connect()
 
         return await retriever.query(
             query=query,
@@ -213,7 +230,7 @@ def create_cortex_mcp_server(
         session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Manually forces background sleep-cycle consolidation."""
-        await _prepare_consolidation()
+        await _prepare_memory_stores()
         result = await daemon.consolidate_batch(limit=limit, session_id=session_id)
         return {
             "consolidated_count": result.events_consolidated,
