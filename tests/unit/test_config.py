@@ -84,4 +84,3 @@ def test_config_rejects_invalid_embedding_dimension_values():
 
     with pytest.raises(ValidationError):
         CortexConfig(embedding_dimension=True)  # type: ignore[arg-type]
-
