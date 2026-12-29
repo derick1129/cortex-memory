@@ -1,42 +1,55 @@
-import asyncio
 import json
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 from uuid import UUID
 
 from cortex.config import CortexConfig
 from cortex.core.models import (
+    EpisodicEvent,
+    EventType,
     GraphNode,
-    GraphRelationship,
+    OutcomeStatus,
     ReconciliationAction,
     ReconciliationInstruction,
+)
+from cortex.engine.reflection import (
+    REFLECTION_SYSTEM_PROMPT,
+    ReflectionProvider,
+    build_reflection_provider,
+    validate_reconciliation_batch,
 )
 from cortex.storage.neo4j_store import Neo4jGraphStore
 from cortex.storage.postgres_store import PostgresEpisodicStore
 
-CONSOLIDATION_PROMPT = """
-You are the CortexMemory Cognitive Reflection Daemon.
-Review the following batch of episodic events from a coding session and extract lasting architectural knowledge.
-Output a JSON array of reconciliation operations:
-- ADD: new node or relationship
-- UPDATE: update node properties
-- DELETE: invalidate existing superseded relationship (set valid_to)
-- NOOP: ephemeral action that requires no graph mutation
+CONSOLIDATION_PROMPT = REFLECTION_SYSTEM_PROMPT
 
-JSON Format:
-[
-  {
-    "action": "ADD" | "UPDATE" | "DELETE" | "NOOP",
-    "target_type": "NODE" | "RELATIONSHIP",
-    "source_id": "...",
-    "target_id": "...",
-    "rel_type": "...",
-    "node_data": { "id": "...", "name": "...", "labels": ["..."], "properties": {} },
-    "relationship_data": { "source_id": "...", "target_id": "...", "rel_type": "...", "confidence": 1.0 },
-    "reasoning": "..."
-  }
-]
-"""
+
+def _record_to_event(record: Mapping[str, Any]) -> EpisodicEvent:
+    raw_payload = record["payload"]
+    payload = json.loads(raw_payload) if isinstance(raw_payload, str) else dict(raw_payload)
+    valid_time = record["valid_time"]
+    if isinstance(valid_time, str):
+        valid_time = datetime.fromisoformat(valid_time)
+    if valid_time.tzinfo is None:
+        valid_time = valid_time.replace(tzinfo=timezone.utc)
+    recorded_time = record.get("recorded_time") or valid_time
+    if isinstance(recorded_time, str):
+        recorded_time = datetime.fromisoformat(recorded_time)
+    event_id = record["event_id"]
+    if not isinstance(event_id, UUID):
+        event_id = UUID(str(event_id))
+    return EpisodicEvent(
+        event_id=event_id,
+        session_id=str(record["session_id"]),
+        turn_index=int(record["turn_index"]),
+        valid_time=valid_time,
+        recorded_time=recorded_time,
+        event_type=EventType(record["event_type"]),
+        target_entity=record.get("target_entity"),
+        payload=payload,
+        outcome_status=OutcomeStatus(record["outcome_status"]),
+        content_hash=str(record.get("content_hash") or ""),
+    )
 
 
 class ConsolidationDaemon:
@@ -45,10 +58,15 @@ class ConsolidationDaemon:
         postgres_store: PostgresEpisodicStore,
         neo4j_store: Neo4jGraphStore,
         config: Optional[CortexConfig] = None,
+        reflection_provider: Optional[ReflectionProvider] = None,
     ) -> None:
         self.pg = postgres_store
         self.neo4j = neo4j_store
         self.config = config or CortexConfig()
+        if reflection_provider is not None:
+            self.reflection_provider: Optional[ReflectionProvider] = reflection_provider
+        else:
+            self.reflection_provider = build_reflection_provider(self.config)
         self._running = False
 
     async def apply_reconciliation(self, instructions: List[ReconciliationInstruction]) -> Dict[str, int]:
@@ -73,13 +91,23 @@ class ConsolidationDaemon:
         records = await self.pg.fetch_unconsolidated_batch(limit=limit)
         if not records:
             return 0
-        event_ids: List[UUID] = [r["event_id"] for r in records]
 
-        # Distill structural knowledge from file edits/commits
+        episodes = [_record_to_event(r) for r in records]
+        episodes.sort(key=lambda ep: (ep.valid_time, str(ep.event_id)))
+        event_ids: List[UUID] = [ep.event_id for ep in episodes]
+
+        if self.reflection_provider is not None:
+            results = await self.reflection_provider.reflect(episodes)
+            validated = validate_reconciliation_batch(episodes, results)
+            await self.neo4j.apply_episode_reconciliations(episodes, validated)
+            await self.pg.mark_consolidated(event_ids)
+            return len(event_ids)
+
+        # Fallback when reflection provider is disabled: structural extraction only
         instructions: List[ReconciliationInstruction] = []
-        for r in records:
-            target = r["target_entity"]
-            if target and r["event_type"] in ("file_edit", "git_commit"):
+        for ep in episodes:
+            target = ep.target_entity
+            if target and ep.event_type in (EventType.FILE_EDIT, EventType.GIT_COMMIT):
                 instructions.append(
                     ReconciliationInstruction(
                         action=ReconciliationAction.ADD,
@@ -88,9 +116,9 @@ class ConsolidationDaemon:
                             id=target,
                             name=target.split("/")[-1],
                             labels=["CodeEntity"],
-                            properties={"last_seen": datetime.now(timezone.utc).isoformat()},
+                            properties={"last_seen": ep.valid_time.isoformat()},
                         ),
-                        reasoning=f"Entity updated in event {r['event_id']}",
+                        reasoning=f"Entity updated in event {ep.event_id}",
                     )
                 )
 

@@ -1,4 +1,6 @@
-from pydantic import Field
+from typing import Literal, Optional
+
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -13,9 +15,19 @@ class CortexConfig(BaseSettings):
     weight_vector: float = Field(default=1.0)
     weight_graph: float = Field(default=1.2)
     weight_episodic: float = Field(default=0.8)
-    llm_model: str = Field(default="claude-3-5-haiku-20241022")
+    llm_provider: Literal["disabled", "anthropic"] = Field(default="disabled")
+    llm_api_key: Optional[SecretStr] = Field(default=None)
+    llm_model: str = Field(default="")
     embedding_model: str = Field(default="BAAI/bge-small-en-v1.5")
     embedding_dimension: int = Field(default=1536)
+
+    @model_validator(mode="after")
+    def _validate_llm_configuration(self) -> "CortexConfig":
+        if self.llm_provider != "disabled" and not self.llm_model.strip():
+            raise ValueError(
+                "CORTEX_LLM_MODEL must be explicitly set when CORTEX_LLM_PROVIDER is enabled."
+            )
+        return self
 
     model_config = SettingsConfigDict(
         env_prefix="CORTEX_",
