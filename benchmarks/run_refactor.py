@@ -210,6 +210,20 @@ def assert_isolated_store_config(
         raise StoreIsolationError(f"Refusing reused Neo4j store target across arms: {store.neo4j_uri}")
 
 
+def _resolve_pythonpath(value: str, *, base_cwd: Path | None = None) -> str:
+    """Absolutize PYTHONPATH entries so changing child cwd preserves configured imports."""
+    origin = base_cwd if base_cwd is not None else Path.cwd()
+    resolved: list[str] = []
+    for entry in value.split(os.pathsep):
+        if not entry:
+            continue
+        p = Path(entry)
+        if not p.is_absolute():
+            p = (origin / p).resolve()
+        resolved.append(str(p))
+    return os.pathsep.join(resolved)
+
+
 def build_isolated_mcp_env(
     store: ProvisionedStoreConfig,
     *,
@@ -217,23 +231,46 @@ def build_isolated_mcp_env(
     consolidation_model: str | None = None,
     consolidation_api_key: str | None = None,
     base_env: Mapping[str, str] | None = None,
+    base_cwd: Path | None = None,
 ) -> dict[str, str]:
-    """Build a minimal MCP subprocess env bound strictly to the arm's isolated stores."""
+    """Build a minimal MCP subprocess env bound strictly to the arm's isolated stores.
+
+    Allowlists only runtime locator env vars (``PATH``, ``HOME``, ``LANG``, ``LC_ALL``,
+    ``TMPDIR``, ``PYTHONPATH``, ``VIRTUAL_ENV``), absolutizing relative ``PYTHONPATH``
+    and ``VIRTUAL_ENV`` entries so launching in an isolated empty ``cwd`` preserves
+    module imports. Explicitly pins store connection keys and LLM/reflection keys
+    (setting ``disabled`` and empty strings when disabled or unset) so ambient host
+    env or checkout ``.env`` files cannot leak into ``CortexConfig``.
+    """
     src = base_env if base_env is not None else os.environ
+    origin = base_cwd if base_cwd is not None else Path.cwd()
     env: dict[str, str] = {}
     for key in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "PYTHONPATH", "VIRTUAL_ENV"):
-        if key in src:
-            env[key] = src[key]
+        if key not in src:
+            continue
+        raw_val = src[key]
+        if key == "PYTHONPATH":
+            resolved = _resolve_pythonpath(raw_val, base_cwd=origin)
+            if resolved:
+                env[key] = resolved
+        elif key == "VIRTUAL_ENV" and raw_val:
+            p = Path(raw_val)
+            env[key] = str(p if p.is_absolute() else (origin / p).resolve())
+        else:
+            env[key] = raw_val
     env["CORTEX_POSTGRES_URL"] = store.postgres_url
     env["CORTEX_NEO4J_URI"] = store.neo4j_uri
     env["CORTEX_NEO4J_USER"] = store.neo4j_user
     env["CORTEX_NEO4J_PASSWORD"] = store.neo4j_password
-    if consolidation_provider and consolidation_provider != "disabled":
-        env["CORTEX_LLM_PROVIDER"] = consolidation_provider
-        if consolidation_model:
-            env["CORTEX_LLM_MODEL"] = consolidation_model
-        if consolidation_api_key:
-            env["CORTEX_LLM_API_KEY"] = consolidation_api_key
+    provider_clean = (consolidation_provider or "").strip()
+    if provider_clean and provider_clean.lower() != "disabled":
+        env["CORTEX_LLM_PROVIDER"] = provider_clean
+        env["CORTEX_LLM_MODEL"] = consolidation_model or ""
+        env["CORTEX_LLM_API_KEY"] = consolidation_api_key or ""
+    else:
+        env["CORTEX_LLM_PROVIDER"] = "disabled"
+        env["CORTEX_LLM_MODEL"] = ""
+        env["CORTEX_LLM_API_KEY"] = ""
     return env
 
 
@@ -1067,10 +1104,19 @@ class StdioMcpMemoryClient:
     consolidation_telemetry_confirmed: bool = False
     supports_consolidation_telemetry_resource: bool = False
 
-    def __init__(self, command: str, args: Sequence[str], env: Mapping[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        command: str,
+        args: Sequence[str],
+        env: Mapping[str, str] | None = None,
+        cwd: str | Path | None = None,
+    ) -> None:
         self.command = command
         self.args = list(args)
         self.env = dict(env) if env is not None else None
+        self.cwd = Path(cwd) if cwd is not None else None
+        self._owns_cwd = False
+        self._effective_cwd: Path | None = None
         self._stack: AsyncExitStack | None = None
         self._session: Any = None
         self._tool_props: dict[str, set[str]] = {}
@@ -1083,41 +1129,57 @@ class StdioMcpMemoryClient:
 
         if self._session is not None:
             return
+        if self.cwd is not None:
+            effective_cwd = self.cwd
+            self._owns_cwd = False
+        else:
+            effective_cwd = Path(tempfile.mkdtemp(prefix="cortex-mcp-cwd-"))
+            self._owns_cwd = True
+        self._effective_cwd = effective_cwd
         self._stack = AsyncExitStack()
-        params = StdioServerParameters(command=self.command, args=self.args, env=self.env)
-        read_stream, write_stream = await self._stack.enter_async_context(stdio_client(params))
-        self._session = await self._stack.enter_async_context(ClientSession(read_stream, write_stream))
-        await self._session.initialize()
-        listed = await self._session.list_tools()
-        self._tool_props = {
-            tool.name: set((tool.inputSchema or {}).get("properties", {}).keys())
-            for tool in listed.tools
-        }
-        self._resource_uris = set()
-        self._resource_templates = set()
-        if callable(getattr(self._session, "list_resources", None)):
-            try:
-                listed_resources = await self._session.list_resources()
-                self._resource_uris = {
-                    str(res.uri) for res in getattr(listed_resources, "resources", [])
-                }
-            except Exception:
-                self._resource_uris = set()
-        if callable(getattr(self._session, "list_resource_templates", None)):
-            try:
-                listed_templates = await self._session.list_resource_templates()
-                self._resource_templates = {
-                    str(tpl.uriTemplate) for tpl in getattr(listed_templates, "resourceTemplates", [])
-                }
-            except Exception:
-                self._resource_templates = set()
-        has_telemetry_resource = (
-            CONSOLIDATION_TELEMETRY_URI in self._resource_uris
-            or CONSOLIDATION_TELEMETRY_TEMPLATE in self._resource_templates
-        )
-        self.supports_consolidation_telemetry_resource = has_telemetry_resource
-        self.tracks_automatic_consolidation = has_telemetry_resource
-        self.consolidation_telemetry_confirmed = has_telemetry_resource
+        try:
+            params = StdioServerParameters(
+                command=self.command,
+                args=self.args,
+                env=self.env,
+                cwd=str(effective_cwd),
+            )
+            read_stream, write_stream = await self._stack.enter_async_context(stdio_client(params))
+            self._session = await self._stack.enter_async_context(ClientSession(read_stream, write_stream))
+            await self._session.initialize()
+            listed = await self._session.list_tools()
+            self._tool_props = {
+                tool.name: set((tool.inputSchema or {}).get("properties", {}).keys())
+                for tool in listed.tools
+            }
+            self._resource_uris = set()
+            self._resource_templates = set()
+            if callable(getattr(self._session, "list_resources", None)):
+                try:
+                    listed_resources = await self._session.list_resources()
+                    self._resource_uris = {
+                        str(res.uri) for res in getattr(listed_resources, "resources", [])
+                    }
+                except Exception:
+                    self._resource_uris = set()
+            if callable(getattr(self._session, "list_resource_templates", None)):
+                try:
+                    listed_templates = await self._session.list_resource_templates()
+                    self._resource_templates = {
+                        str(tpl.uriTemplate) for tpl in getattr(listed_templates, "resourceTemplates", [])
+                    }
+                except Exception:
+                    self._resource_templates = set()
+            has_telemetry_resource = (
+                CONSOLIDATION_TELEMETRY_URI in self._resource_uris
+                or CONSOLIDATION_TELEMETRY_TEMPLATE in self._resource_templates
+            )
+            self.supports_consolidation_telemetry_resource = has_telemetry_resource
+            self.tracks_automatic_consolidation = has_telemetry_resource
+            self.consolidation_telemetry_confirmed = has_telemetry_resource
+        except Exception:
+            await self.close()
+            raise
 
     async def read_consolidation_telemetry(self, session_id: str | None = None) -> dict[str, Any] | None:
         """Read the server's read-only process-scoped consolidation telemetry resource."""
@@ -1141,10 +1203,16 @@ class StdioMcpMemoryClient:
         return None
 
     async def close(self) -> None:
-        if self._stack is not None:
-            await self._stack.aclose()
+        try:
+            if self._stack is not None:
+                await self._stack.aclose()
+        finally:
             self._stack = None
             self._session = None
+            if self._owns_cwd and self._effective_cwd is not None:
+                shutil.rmtree(self._effective_cwd, ignore_errors=True)
+            self._effective_cwd = None
+            self._owns_cwd = False
 
     async def _call_tool(self, name: str, args: dict[str, Any]) -> Any:
         await self.connect()
@@ -1600,6 +1668,9 @@ def build_definitions(cache_accounting_mode: str = "inclusive") -> dict[str, str
         "input_tokens": cache_desc,
         "output_tokens": "Provider-reported completion/output tokens for the turn.",
         "consolidation_tokens": "Background reflection model usage (manual and automatic calls) recorded separately via the read-only cortex://telemetry/consolidation MCP resource; marked incomplete/unconfirmed and excluded from total comparisons when usage is unavailable, calls fail, or session episodes remain pending.",
+        "consolidation_cache_accounting_mode": "Derived from the reflection provider independently of the main arm (anthropic -> additive, openai -> inclusive; otherwise falls back to main arm cache_accounting_mode).",
+        "pricing": "USD cost uses per-model input_per_mtok, cached_input_per_mtok (defaults to input_per_mtok), cache_creation_input_per_mtok (defaults to input_per_mtok), and output_per_mtok.",
+        "mcp_isolation": "StdioMcpMemoryClient spawns the MCP child in an isolated empty temporary cwd (never loads checkout .env), absolutizes relative PYTHONPATH/VIRTUAL_ENV entries to preserve configured imports, allowlists only PATH/HOME/LANG/LC_ALL/TMPDIR/PYTHONPATH/VIRTUAL_ENV, and explicitly pins CORTEX_POSTGRES_URL, CORTEX_NEO4J_URI, CORTEX_NEO4J_USER, CORTEX_NEO4J_PASSWORD, CORTEX_LLM_PROVIDER (disabled when unset/disabled), CORTEX_LLM_MODEL (empty when disabled/unset), and CORTEX_LLM_API_KEY (empty when disabled/unset). Other CortexConfig fields use their declared defaults.",
         "sandbox_execution": "All agent run_tests calls and command_exit_zero checkpoints execute inside a disposable Docker container with --network none, --read-only, fixture-only :ro mount, no inherited secrets, bounded resources, and timeout; fails closed if unavailable.",
         "store_isolation": "Each live CortexMemory arm provisions disposable isolated Postgres and Neo4j containers with ephemeral credentials, refuses shared defaults, and guarantees failure-safe cleanup.",
         "ttft_ms": "Monotonic wall-clock milliseconds from request dispatch to first streamed token; null when non-streaming or unobserved.",
@@ -1911,6 +1982,34 @@ def _sum_optional(values: Sequence[int | None]) -> int | None:
     return int(sum(v for v in values if v is not None))
 
 
+def _sum_present_ints(values: Sequence[int | None]) -> int | None:
+    present = [int(v) for v in values if v is not None]
+    return sum(present) if present else None
+
+
+def _provider_cache_accounting_mode(provider: str | None, *, default_mode: str = "inclusive") -> str:
+    """Return provider-specific cache accounting mode, falling back to default_mode."""
+    if provider is None:
+        return default_mode
+    normalized = str(provider).strip().lower()
+    if normalized == "anthropic":
+        return "additive"
+    if normalized == "openai":
+        return "inclusive"
+    return default_mode
+
+
+def _consolidation_cache_accounting_mode(
+    consol: Mapping[str, Any],
+    *,
+    default_mode: str = "inclusive",
+) -> str:
+    explicit = consol.get("cache_accounting_mode")
+    if explicit in {"inclusive", "additive"}:
+        return str(explicit)
+    return _provider_cache_accounting_mode(consol.get("provider"), default_mode=default_mode)
+
+
 def _is_non_negative_int(value: Any) -> bool:
     return not isinstance(value, bool) and isinstance(value, int) and value >= 0
 
@@ -2128,7 +2227,8 @@ def _compute_cost_usd(
     model: str | None,
     input_tokens: int | None,
     output_tokens: int | None,
-    cache_read_input_tokens: int | None,
+    cache_read_input_tokens: int | None = None,
+    cache_creation_input_tokens: int | None = None,
     pricing: Mapping[str, Mapping[str, float]] | None,
     cache_accounting_mode: str,
 ) -> float | None:
@@ -2140,14 +2240,17 @@ def _compute_cost_usd(
     in_rate = float(rates["input_per_mtok"])
     out_rate = float(rates["output_per_mtok"])
     cached_rate = float(rates.get("cached_input_per_mtok", in_rate))
+    cache_create_rate = float(rates.get("cache_creation_input_per_mtok", in_rate))
     cache_read = int(cache_read_input_tokens or 0)
+    cache_create = int(cache_creation_input_tokens or 0)
     if cache_accounting_mode == "inclusive":
-        uncached = max(0, int(input_tokens) - cache_read)
+        uncached = max(0, int(input_tokens) - cache_read - cache_create)
     else:
         uncached = int(input_tokens)
     return (
         (uncached / 1_000_000.0) * in_rate
         + (cache_read / 1_000_000.0) * cached_rate
+        + (cache_create / 1_000_000.0) * cache_create_rate
         + (int(output_tokens) / 1_000_000.0) * out_rate
     )
 
@@ -2323,11 +2426,17 @@ def summarize_runs(
                 )
             )
         )
+        consol_cache_mode = (
+            _consolidation_cache_accounting_mode(cortex_consol, default_mode=cache_accounting_mode)
+            if cortex is not None
+            else None
+        )
         entry: dict[str, Any] = {
             "pair_id": pid,
             "comparable": comparable,
             "exclusion_reasons": reasons,
             "consolidation_telemetry_status": pair_consol_status,
+            "consolidation_cache_accounting_mode": consol_cache_mode,
             "consolidation_cost_complete": pair_consol_complete,
             "baseline_input_tokens": None,
             "cortex_hot_path_input_tokens": None,
@@ -2349,7 +2458,8 @@ def summarize_runs(
                 for t in cortex.get("turns", [])
             )
             consol = cortex.get("consolidation") or {}
-            c_consol_in = _consolidation_effective_input_tokens(consol, cache_accounting_mode) or 0
+            effective_consol_mode = consol_cache_mode or cache_accounting_mode
+            c_consol_in = _consolidation_effective_input_tokens(consol, effective_consol_mode) or 0
             c_total_in = c_hot_in + c_consol_in
 
             hot_pct = ((b_in - c_hot_in) / b_in * 100.0) if b_in > 0 else None
@@ -2357,8 +2467,14 @@ def summarize_runs(
 
             b_out = _sum_optional([t.get("output_tokens") for t in baseline.get("turns", [])])
             c_out = _sum_optional([t.get("output_tokens") for t in cortex.get("turns", [])])
-            b_cache_read = _sum_optional([t.get("cache_read_input_tokens") for t in baseline.get("turns", [])])
-            c_cache_read = _sum_optional([t.get("cache_read_input_tokens") for t in cortex.get("turns", [])])
+            b_cache_read = _sum_present_ints([t.get("cache_read_input_tokens") for t in baseline.get("turns", [])])
+            c_cache_read = _sum_present_ints([t.get("cache_read_input_tokens") for t in cortex.get("turns", [])])
+            b_cache_create = _sum_present_ints(
+                [t.get("cache_creation_input_tokens") for t in baseline.get("turns", [])]
+            )
+            c_cache_create = _sum_present_ints(
+                [t.get("cache_creation_input_tokens") for t in cortex.get("turns", [])]
+            )
             b_raw_in = _sum_optional([t.get("input_tokens") for t in baseline.get("turns", [])])
             c_raw_in = _sum_optional([t.get("input_tokens") for t in cortex.get("turns", [])])
 
@@ -2367,6 +2483,7 @@ def summarize_runs(
                 input_tokens=b_raw_in,
                 output_tokens=b_out,
                 cache_read_input_tokens=b_cache_read,
+                cache_creation_input_tokens=b_cache_create,
                 pricing=pricing,
                 cache_accounting_mode=cache_accounting_mode,
             )
@@ -2375,6 +2492,7 @@ def summarize_runs(
                 input_tokens=c_raw_in,
                 output_tokens=c_out,
                 cache_read_input_tokens=c_cache_read,
+                cache_creation_input_tokens=c_cache_create,
                 pricing=pricing,
                 cache_accounting_mode=cache_accounting_mode,
             )
@@ -2385,8 +2503,9 @@ def summarize_runs(
                     input_tokens=consol.get("input_tokens"),
                     output_tokens=consol.get("output_tokens"),
                     cache_read_input_tokens=consol.get("cache_read_input_tokens"),
+                    cache_creation_input_tokens=consol.get("cache_creation_input_tokens"),
                     pricing=pricing,
-                    cache_accounting_mode=cache_accounting_mode,
+                    cache_accounting_mode=effective_consol_mode,
                 )
             c_total_cost = (
                 (float(c_hot_cost) + float(c_consol_cost))
@@ -3397,7 +3516,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     mcp_args = args.mcp_args if args.mcp_args is not None else ["-m", "cortex.mcp.server"]
     consolidation_api_key = (
         os.environ.get("CORTEX_LLM_API_KEY")
-        if args.consolidation_provider and args.consolidation_provider != "disabled"
+        if args.consolidation_provider and args.consolidation_provider.strip().lower() != "disabled"
         else None
     )
 

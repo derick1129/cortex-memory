@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -953,17 +954,60 @@ def test_store_isolation_validation_and_env_sanitization(monkeypatch: pytest.Mon
     with pytest.raises(harness.StoreIsolationError, match="reused Postgres"):
         harness.assert_isolated_store_config(good, seen_postgres_targets=seen_pg, seen_neo4j_targets=seen_neo)
 
-    # MCP env must strip host API keys and unrelated secrets
+    # MCP env must strip host API keys and unrelated secrets, and explicitly pin disabled LLM keys
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-leak-me")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-leak-me-too")
     monkeypatch.setenv("OTHER_SECRET", "nope")
-    env = harness.build_isolated_mcp_env(good, consolidation_provider="disabled")
+    monkeypatch.setenv("CORTEX_LLM_PROVIDER", "anthropic")
+    monkeypatch.setenv("CORTEX_LLM_MODEL", "host-leak-model")
+    monkeypatch.setenv("CORTEX_LLM_API_KEY", "sk-host-leak")
+    monkeypatch.setenv("CORTEX_EMBEDDING_MODEL", "host-embed-leak")
+    monkeypatch.setenv("CORTEX_WORKING_MEMORY_TOKEN_CAP", "99999")
+    fake_origin = Path("/tmp/cortex-fake-origin")
+    monkeypatch.setenv("PYTHONPATH", f"src{os.pathsep}./extra{os.pathsep}")
+    monkeypatch.setenv("VIRTUAL_ENV", ".venv")
+    env = harness.build_isolated_mcp_env(good, consolidation_provider="disabled", base_cwd=fake_origin)
     assert env["CORTEX_POSTGRES_URL"] == good.postgres_url
     assert env["CORTEX_NEO4J_URI"] == good.neo4j_uri
+    assert env["CORTEX_NEO4J_USER"] == good.neo4j_user
     assert env["CORTEX_NEO4J_PASSWORD"] == good.neo4j_password
+    assert env["CORTEX_LLM_PROVIDER"] == "disabled"
+    assert env["CORTEX_LLM_MODEL"] == ""
+    assert env["CORTEX_LLM_API_KEY"] == ""
+    assert env["PYTHONPATH"] == f"{(fake_origin / 'src').resolve()}{os.pathsep}{(fake_origin / 'extra').resolve()}"
+    assert env["VIRTUAL_ENV"] == str((fake_origin / ".venv").resolve())
     assert "ANTHROPIC_API_KEY" not in env
     assert "OPENAI_API_KEY" not in env
     assert "OTHER_SECRET" not in env
+    assert "CORTEX_EMBEDDING_MODEL" not in env
+    assert "CORTEX_WORKING_MEMORY_TOKEN_CAP" not in env
+
+    # Enabled consolidation preserves declared config; missing key pinned empty (no ambient leak)
+    env_enabled = harness.build_isolated_mcp_env(
+        good,
+        consolidation_provider="anthropic",
+        consolidation_model="declared-haiku",
+        consolidation_api_key="sk-declared",
+    )
+    assert env_enabled["CORTEX_LLM_PROVIDER"] == "anthropic"
+    assert env_enabled["CORTEX_LLM_MODEL"] == "declared-haiku"
+    assert env_enabled["CORTEX_LLM_API_KEY"] == "sk-declared"
+
+    env_enabled_no_key = harness.build_isolated_mcp_env(
+        good,
+        consolidation_provider="anthropic",
+        consolidation_model="declared-haiku",
+        consolidation_api_key=None,
+    )
+    assert env_enabled_no_key["CORTEX_LLM_PROVIDER"] == "anthropic"
+    assert env_enabled_no_key["CORTEX_LLM_MODEL"] == "declared-haiku"
+    assert env_enabled_no_key["CORTEX_LLM_API_KEY"] == ""
+
+    # Whitespace/case-insensitive disabled still pins disabled + empty creds
+    env_none = harness.build_isolated_mcp_env(good, consolidation_provider=" Disabled ", consolidation_model="ignored")
+    assert env_none["CORTEX_LLM_PROVIDER"] == "disabled"
+    assert env_none["CORTEX_LLM_MODEL"] == ""
+    assert env_none["CORTEX_LLM_API_KEY"] == ""
 
 
 @pytest.mark.asyncio
@@ -1598,3 +1642,512 @@ async def test_stdio_mcp_client_reads_real_cortex_telemetry_resource_and_handles
     legacy._resource_uris = set()
     legacy._resource_templates = set()
     assert await legacy.read_consolidation_telemetry(session_id="sess_old") is None
+
+
+@pytest.mark.asyncio
+async def test_stdio_mcp_client_isolated_cwd_blocks_host_dotenv_and_preserves_imports(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = _load_harness()
+
+    fake_checkout = tmp_path / "checkout"
+    fake_checkout.mkdir()
+    (fake_checkout / ".env").write_text(
+        "\n".join(
+            [
+                "CORTEX_LLM_PROVIDER=anthropic",
+                "CORTEX_LLM_MODEL=sentinel-dotenv-model",
+                "CORTEX_LLM_API_KEY=sk-sentinel-dotenv-secret",
+                "CORTEX_EMBEDDING_MODEL=sentinel-embedding-model",
+                "CORTEX_WORKING_MEMORY_TOKEN_CAP=12345",
+                "CORTEX_POSTGRES_URL=postgresql://sentinel:sentinel@localhost:5432/sentinel",
+                "CORTEX_NEO4J_URI=bolt://localhost:7687",
+                "CORTEX_NEO4J_USER=sentinel_user",
+                "CORTEX_NEO4J_PASSWORD=sentinel_password",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    # Relative PYTHONPATH package in checkout to prove absolutization preserves imports across cwd change.
+    sentinel_src = fake_checkout / "rel_src"
+    sentinel_src.mkdir()
+    (sentinel_src / "rel_import_marker.py").write_text("MARKER = 'imported-via-rel-pythonpath'\n", encoding="utf-8")
+
+    monkeypatch.chdir(fake_checkout)
+    monkeypatch.setenv("PYTHONPATH", "rel_src")
+    monkeypatch.setenv("CORTEX_LLM_PROVIDER", "anthropic")
+    monkeypatch.setenv("CORTEX_LLM_MODEL", "host-env-sentinel")
+    monkeypatch.setenv("CORTEX_LLM_API_KEY", "sk-host-env-sentinel")
+    monkeypatch.setenv("CORTEX_EMBEDDING_MODEL", "host-env-embed-sentinel")
+
+    store = harness.ProvisionedStoreConfig(
+        namespace="ns-dotenv-iso",
+        postgres_url="postgresql://cortex:unique_iso_pw@127.0.0.1:49100/cortex_iso_test",
+        neo4j_uri="bolt://127.0.0.1:49101",
+        neo4j_user="neo4j",
+        neo4j_password="unique_iso_neo_pw",
+    )
+    env = harness.build_isolated_mcp_env(store, consolidation_provider="disabled")
+
+    probe_script = (
+        "import json, os; from pathlib import Path; "
+        "from mcp.server.fastmcp import FastMCP; "
+        "import cortex.mcp.server as cms; "
+        "from cortex.config import CortexConfig; "
+        "import rel_import_marker; "
+        "mcp = FastMCP('probe'); "
+        "\n@mcp.tool()\n"
+        "def inspect_env() -> dict:\n"
+        "    cfg = CortexConfig()\n"
+        "    key_val = cfg.llm_api_key.get_secret_value() if cfg.llm_api_key is not None else ''\n"
+        "    return {\n"
+        "        'cwd': str(Path.cwd().resolve()),\n"
+        "        'cwd_entries': sorted(p.name for p in Path.cwd().iterdir()),\n"
+        "        'marker': rel_import_marker.MARKER,\n"
+        "        'cortex_server_file': str(Path(cms.__file__).resolve()),\n"
+        "        'llm_provider': cfg.llm_provider,\n"
+        "        'llm_model': cfg.llm_model,\n"
+        "        'llm_api_key': key_val,\n"
+        "        'embedding_model': cfg.embedding_model,\n"
+        "        'working_memory_token_cap': cfg.working_memory_token_cap,\n"
+        "        'postgres_url': cfg.postgres_url,\n"
+        "        'neo4j_uri': cfg.neo4j_uri,\n"
+        "        'neo4j_user': cfg.neo4j_user,\n"
+        "        'neo4j_password': cfg.neo4j_password,\n"
+        "    }\n"
+        "mcp.run(transport='stdio')\n"
+    )
+
+    client = harness.StdioMcpMemoryClient(sys.executable, ["-c", probe_script], env=env)
+    child_cwd: Path | None = None
+    try:
+        await client.connect()
+        child_cwd = client._effective_cwd
+        assert child_cwd is not None
+        assert child_cwd.resolve() != fake_checkout.resolve()
+        info = await client._call_tool("inspect_env", {})
+        assert info["cwd"] == str(child_cwd.resolve())
+        assert info["cwd_entries"] == []
+        assert info["marker"] == "imported-via-rel-pythonpath"
+        assert info["cortex_server_file"].endswith("src/cortex/mcp/server.py") or "cortex/mcp/server.py" in info[
+            "cortex_server_file"
+        ]
+        # Zero host .env or host env sentinels loaded; disabled LLM pinned explicitly.
+        assert info["llm_provider"] == "disabled"
+        assert info["llm_model"] == ""
+        assert info["llm_api_key"] == ""
+        assert info["embedding_model"] == "BAAI/bge-small-en-v1.5"
+        assert info["working_memory_token_cap"] == 4000
+        assert info["postgres_url"] == store.postgres_url
+        assert info["neo4j_uri"] == store.neo4j_uri
+        assert info["neo4j_user"] == store.neo4j_user
+        assert info["neo4j_password"] == store.neo4j_password
+        assert "sentinel" not in json.dumps(info)
+    finally:
+        await client.close()
+
+    assert child_cwd is not None and not child_cwd.exists()
+
+    # Failed connect() must also remove the owned temporary cwd.
+    bad_client = harness.StdioMcpMemoryClient(sys.executable, ["-c", "import sys; sys.exit(1)"], env=env)
+    with pytest.raises(Exception):
+        await bad_client.connect()
+    assert bad_client._effective_cwd is None
+
+
+def test_compute_cost_usd_counts_cache_creation_with_optional_rate() -> None:
+    harness = _load_harness()
+
+    pricing_explicit = {
+        "claude-main": {
+            "input_per_mtok": 3.0,
+            "cached_input_per_mtok": 0.3,
+            "cache_creation_input_per_mtok": 3.75,
+            "output_per_mtok": 15.0,
+        },
+        "claude-default-create": {
+            "input_per_mtok": 4.0,
+            "cached_input_per_mtok": 0.4,
+            "output_per_mtok": 20.0,
+        },
+    }
+
+    # Additive mode with distinct cache_creation_input_per_mtok
+    cost_explicit = harness._compute_cost_usd(
+        model="claude-main",
+        input_tokens=1_000_000,
+        output_tokens=1_000_000,
+        cache_read_input_tokens=1_000_000,
+        cache_creation_input_tokens=1_000_000,
+        pricing=pricing_explicit,
+        cache_accounting_mode="additive",
+    )
+    assert cost_explicit == pytest.approx(3.0 + 0.3 + 3.75 + 15.0)
+
+    # Additive mode without cache_creation_input_per_mtok defaults to input_per_mtok
+    cost_default = harness._compute_cost_usd(
+        model="claude-default-create",
+        input_tokens=1_000_000,
+        output_tokens=1_000_000,
+        cache_read_input_tokens=1_000_000,
+        cache_creation_input_tokens=1_000_000,
+        pricing=pricing_explicit,
+        cache_accounting_mode="additive",
+    )
+    assert cost_default == pytest.approx(4.0 + 0.4 + 4.0 + 20.0)
+
+    # Inclusive mode subtracts both cache_read and cache_creation so tokens are not double-charged
+    cost_inclusive = harness._compute_cost_usd(
+        model="claude-main",
+        input_tokens=1_000_000,
+        output_tokens=0,
+        cache_read_input_tokens=200_000,
+        cache_creation_input_tokens=100_000,
+        pricing=pricing_explicit,
+        cache_accounting_mode="inclusive",
+    )
+    expected_inclusive = (700_000 / 1e6) * 3.0 + (200_000 / 1e6) * 0.3 + (100_000 / 1e6) * 3.75
+    assert cost_inclusive == pytest.approx(expected_inclusive)
+
+
+def test_summarize_runs_derives_reflection_cache_mode_from_provider() -> None:
+    harness = _load_harness()
+
+    pricing = {
+        "gpt-main": {
+            "input_per_mtok": 2.0,
+            "cached_input_per_mtok": 0.5,
+            "output_per_mtok": 8.0,
+        },
+        "claude-reflect": {
+            "input_per_mtok": 1.0,
+            "cached_input_per_mtok": 0.1,
+            "cache_creation_input_per_mtok": 1.25,
+            "output_per_mtok": 5.0,
+        },
+        "claude-reflect-default-create": {
+            "input_per_mtok": 1.0,
+            "cached_input_per_mtok": 0.1,
+            "output_per_mtok": 5.0,
+        },
+    }
+
+    # Mixed: OpenAI main arm (inclusive) + Anthropic reflection (additive)
+    baseline_openai = harness.make_arm_run(
+        arm="baseline",
+        pair_id=1,
+        arm_order=["baseline", "cortex"],
+        position_in_pair=1,
+        session_id="sb",
+        memory_namespace="nsb",
+        workspace_path="/tmp/b",
+        cold_start=True,
+        status="completed",
+        turns=[
+            harness.make_turn_record(
+                arm="baseline",
+                pair_id=1,
+                arm_order=["baseline", "cortex"],
+                position_in_pair=1,
+                session_id="sb",
+                turn=1,
+                cold_start=True,
+                success=True,
+                input_tokens=1_000,
+                output_tokens=100,
+                cache_read_input_tokens=200,
+                cache_creation_input_tokens=0,
+            )
+        ],
+    )
+    cortex_openai_with_anthropic_reflect = harness.make_arm_run(
+        arm="cortex",
+        pair_id=1,
+        arm_order=["baseline", "cortex"],
+        position_in_pair=2,
+        session_id="sc",
+        memory_namespace="nsc",
+        workspace_path="/tmp/c",
+        cold_start=True,
+        status="completed",
+        turns=[
+            harness.make_turn_record(
+                arm="cortex",
+                pair_id=1,
+                arm_order=["baseline", "cortex"],
+                position_in_pair=2,
+                session_id="sc",
+                turn=1,
+                cold_start=True,
+                success=True,
+                input_tokens=400,
+                output_tokens=100,
+                cache_read_input_tokens=100,
+                cache_creation_input_tokens=None,
+            )
+        ],
+        consolidation={
+            "model": "claude-reflect",
+            "provider": "anthropic",
+            "telemetry_status": "complete",
+            "automatic_calls_tracked": True,
+            "calls": 1,
+            "input_tokens": 100,
+            "output_tokens": 40,
+            "cache_read_input_tokens": 80,
+            "cache_creation_input_tokens": 50,
+            "cost_usd": None,
+            "incomplete_reasons": [],
+        },
+    )
+
+    summary, comparisons = harness.summarize_runs(
+        [baseline_openai, cortex_openai_with_anthropic_reflect],
+        expected_turns=1,
+        expected_pairs=1,
+        cache_accounting_mode="inclusive",
+        model="gpt-main",
+        pricing=pricing,
+    )
+    cmp0 = comparisons[0]
+    assert cmp0["comparable"] is True
+    assert cmp0["consolidation_cache_accounting_mode"] == "additive"
+    assert cmp0["baseline_input_tokens"] == 1_000
+    assert cmp0["cortex_hot_path_input_tokens"] == 400
+    # Anthropic reflection effective input = 100 + 80 + 50 = 230 (not 100)
+    assert cmp0["cortex_consolidation_input_tokens"] == 230
+    assert cmp0["cortex_total_input_tokens"] == 630
+    assert cmp0["hot_path_input_token_reduction_pct"] == pytest.approx(60.0)
+    assert cmp0["input_token_reduction_pct"] == pytest.approx(37.0)
+    assert summary["input_token_reduction_pct"] == pytest.approx(37.0)
+
+    expected_b_cost = (800 / 1e6) * 2.0 + (200 / 1e6) * 0.5 + (100 / 1e6) * 8.0
+    expected_c_hot_cost = (300 / 1e6) * 2.0 + (100 / 1e6) * 0.5 + (100 / 1e6) * 8.0
+    expected_c_consol_cost = (100 / 1e6) * 1.0 + (80 / 1e6) * 0.1 + (50 / 1e6) * 1.25 + (40 / 1e6) * 5.0
+    assert cmp0["baseline_cost_usd"] == pytest.approx(expected_b_cost)
+    assert cmp0["cortex_total_cost_usd"] == pytest.approx(expected_c_hot_cost + expected_c_consol_cost)
+
+    # Same mixed run with reflection model omitting cache_creation_input_per_mtok -> defaults to input_per_mtok
+    cortex_default_create = dict(cortex_openai_with_anthropic_reflect)
+    cortex_default_create["consolidation"] = dict(
+        cortex_openai_with_anthropic_reflect["consolidation"],
+        model="claude-reflect-default-create",
+    )
+    _, comparisons_default = harness.summarize_runs(
+        [baseline_openai, cortex_default_create],
+        expected_turns=1,
+        expected_pairs=1,
+        cache_accounting_mode="inclusive",
+        model="gpt-main",
+        pricing=pricing,
+    )
+    expected_default_consol_cost = (100 / 1e6) * 1.0 + (80 / 1e6) * 0.1 + (50 / 1e6) * 1.0 + (40 / 1e6) * 5.0
+    assert comparisons_default[0]["cortex_total_cost_usd"] == pytest.approx(
+        expected_c_hot_cost + expected_default_consol_cost
+    )
+
+    # Reverse mixed: Anthropic main arm (additive) + OpenAI reflection (inclusive)
+    cortex_anthropic_with_openai_reflect = harness.make_arm_run(
+        arm="cortex",
+        pair_id=1,
+        arm_order=["baseline", "cortex"],
+        position_in_pair=2,
+        session_id="sc2",
+        memory_namespace="nsc2",
+        workspace_path="/tmp/c2",
+        cold_start=True,
+        status="completed",
+        turns=[
+            harness.make_turn_record(
+                arm="cortex",
+                pair_id=1,
+                arm_order=["baseline", "cortex"],
+                position_in_pair=2,
+                session_id="sc2",
+                turn=1,
+                cold_start=True,
+                success=True,
+                input_tokens=300,
+                output_tokens=50,
+                cache_read_input_tokens=100,
+                cache_creation_input_tokens=50,
+            )
+        ],
+        consolidation={
+            "model": "gpt-main",
+            "provider": "openai",
+            "telemetry_status": "complete",
+            "automatic_calls_tracked": True,
+            "calls": 1,
+            "input_tokens": 200,
+            "output_tokens": 30,
+            "cache_read_input_tokens": 150,
+            "cache_creation_input_tokens": 0,
+            "cost_usd": None,
+            "incomplete_reasons": [],
+        },
+    )
+    baseline_anthropic = harness.make_arm_run(
+        arm="baseline",
+        pair_id=1,
+        arm_order=["baseline", "cortex"],
+        position_in_pair=1,
+        session_id="sb2",
+        memory_namespace="nsb2",
+        workspace_path="/tmp/b2",
+        cold_start=True,
+        status="completed",
+        turns=[
+            harness.make_turn_record(
+                arm="baseline",
+                pair_id=1,
+                arm_order=["baseline", "cortex"],
+                position_in_pair=1,
+                session_id="sb2",
+                turn=1,
+                cold_start=True,
+                success=True,
+                input_tokens=900,
+                output_tokens=50,
+                cache_read_input_tokens=100,
+                cache_creation_input_tokens=None,
+            )
+        ],
+    )
+    _, comparisons_rev = harness.summarize_runs(
+        [baseline_anthropic, cortex_anthropic_with_openai_reflect],
+        expected_turns=1,
+        expected_pairs=1,
+        cache_accounting_mode="additive",
+        model="claude-reflect",
+        pricing=pricing,
+    )
+    rev0 = comparisons_rev[0]
+    assert rev0["comparable"] is True
+    assert rev0["consolidation_cache_accounting_mode"] == "inclusive"
+    assert rev0["cortex_hot_path_input_tokens"] == 450
+    # OpenAI reflection effective input stays 200 (not 200 + 150)
+    assert rev0["cortex_consolidation_input_tokens"] == 200
+    assert rev0["cortex_total_input_tokens"] == 650
+    expected_rev_b_cost = (900 / 1e6) * 1.0 + (100 / 1e6) * 0.1 + (50 / 1e6) * 5.0
+    expected_rev_c_hot_cost = (300 / 1e6) * 1.0 + (100 / 1e6) * 0.1 + (50 / 1e6) * 1.25 + (50 / 1e6) * 5.0
+    expected_rev_c_consol_cost = (50 / 1e6) * 2.0 + (150 / 1e6) * 0.5 + (30 / 1e6) * 8.0
+    assert rev0["baseline_cost_usd"] == pytest.approx(expected_rev_b_cost)
+    assert rev0["cortex_total_cost_usd"] == pytest.approx(expected_rev_c_hot_cost + expected_rev_c_consol_cost)
+
+    defs = harness.build_definitions("inclusive")
+    assert "cache_creation_input_per_mtok" in defs["pricing"]
+    assert "anthropic -> additive" in defs["consolidation_cache_accounting_mode"]
+    assert "CORTEX_LLM_PROVIDER" in defs["mcp_isolation"]
+    assert "isolated empty temporary cwd" in defs["mcp_isolation"]
+
+
+def test_summarize_runs_counts_partial_turn_cache_creation_in_cost() -> None:
+    harness = _load_harness()
+    pricing = {
+        "claude-main": {
+            "input_per_mtok": 3.0,
+            "cached_input_per_mtok": 0.3,
+            "cache_creation_input_per_mtok": 3.75,
+            "output_per_mtok": 15.0,
+        }
+    }
+    baseline = harness.make_arm_run(
+        arm="baseline",
+        pair_id=1,
+        arm_order=["baseline", "cortex"],
+        position_in_pair=1,
+        session_id="sb",
+        memory_namespace="nsb",
+        workspace_path="/tmp/b",
+        cold_start=True,
+        status="completed",
+        turns=[
+            harness.make_turn_record(
+                arm="baseline",
+                pair_id=1,
+                arm_order=["baseline", "cortex"],
+                position_in_pair=1,
+                session_id="sb",
+                turn=1,
+                cold_start=True,
+                success=True,
+                input_tokens=100,
+                output_tokens=10,
+                cache_read_input_tokens=20,
+                cache_creation_input_tokens=50,
+            ),
+            harness.make_turn_record(
+                arm="baseline",
+                pair_id=1,
+                arm_order=["baseline", "cortex"],
+                position_in_pair=1,
+                session_id="sb",
+                turn=2,
+                cold_start=False,
+                success=True,
+                input_tokens=100,
+                output_tokens=10,
+                cache_read_input_tokens=None,
+                cache_creation_input_tokens=None,
+            ),
+        ],
+    )
+    cortex = harness.make_arm_run(
+        arm="cortex",
+        pair_id=1,
+        arm_order=["baseline", "cortex"],
+        position_in_pair=2,
+        session_id="sc",
+        memory_namespace="nsc",
+        workspace_path="/tmp/c",
+        cold_start=True,
+        status="completed",
+        turns=[
+            harness.make_turn_record(
+                arm="cortex",
+                pair_id=1,
+                arm_order=["baseline", "cortex"],
+                position_in_pair=2,
+                session_id="sc",
+                turn=1,
+                cold_start=True,
+                success=True,
+                input_tokens=80,
+                output_tokens=10,
+                cache_read_input_tokens=10,
+                cache_creation_input_tokens=0,
+            ),
+            harness.make_turn_record(
+                arm="cortex",
+                pair_id=1,
+                arm_order=["baseline", "cortex"],
+                position_in_pair=2,
+                session_id="sc",
+                turn=2,
+                cold_start=False,
+                success=True,
+                input_tokens=80,
+                output_tokens=10,
+                cache_read_input_tokens=10,
+                cache_creation_input_tokens=0,
+            ),
+        ],
+        consolidation=harness.empty_consolidation_usage(
+            telemetry_status="complete",
+            automatic_calls_tracked=True,
+            automatic_calls=0,
+        ),
+    )
+    _, cmps = harness.summarize_runs(
+        [baseline, cortex],
+        expected_turns=2,
+        expected_pairs=1,
+        cache_accounting_mode="additive",
+        model="claude-main",
+        pricing=pricing,
+    )
+    expected_b = (200 / 1e6) * 3.0 + (20 / 1e6) * 0.3 + (50 / 1e6) * 3.75 + (20 / 1e6) * 15.0
+    assert cmps[0]["baseline_cost_usd"] == pytest.approx(expected_b)
