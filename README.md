@@ -2,7 +2,7 @@
 
 > **Bi-Temporal, 4-Tier Hybrid Cognitive Memory Engine for Autonomous Coding Agents**
 
-CortexMemory provides external cognitive memory for AI coding assistants via the **Model Context Protocol (MCP)**. By decoupling active working context from long-term memory, it maintains a lean, stationary context window ($O(1)$) that cuts token consumption by **~82%**, eliminates compaction amnesia, and prevents repetitive debugging loops.
+CortexMemory provides external cognitive memory for AI coding assistants via the **Model Context Protocol (MCP)**. It keeps a bounded scratchpad, records past work, and retrieves relevant decisions and dependencies across sessions.
 
 The engine runs **100% locally on your machine** using Docker (PostgreSQL 16 + Neo4j 5.26) and local vector embeddings.
 
@@ -68,7 +68,7 @@ CortexMemory maps cognitive memory to computer storage tiers (Registers $\righta
                                        ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │  Tier 3: Semantic Store (Fast Inverted Search Index)                        │
-│  - Engine: Neo4j Native Lucene Vector Index (1536-dim Cosine Similarity)    │
+│  - Engine: Neo4j Native Lucene Vector Index (384-dim Cosine Similarity )    │
 │  - Role: Dense vector embeddings of entities, patterns, and decisions       │
 │  - Benefit: Conceptual discovery when exact symbol names are unknown        │
 └──────────────────────────────────────┬──────────────────────────────────────┘
@@ -116,9 +116,13 @@ docker compose -f docker/docker-compose.yml up -d
 ### 2. Install & Verify
 ```bash
 uv sync
-uv run pytest
+uv run pytest tests/unit -q
 ```
-*(Runs the 42 unit and integration tests across storage tiers, hashing, RRF, and FastMCP tools).*
+To verify automatic consolidation and recall with disposable PostgreSQL and Neo4j instances, initialize PostgreSQL with `docker/postgres-init/01-schema.sql`. Set `CORTEX_TEST_POSTGRES_URL`, `CORTEX_TEST_NEO4J_URI`, `CORTEX_TEST_NEO4J_USER`, and `CORTEX_TEST_NEO4J_PASSWORD` to point to those instances, then run:
+
+```bash
+CORTEX_RUN_INTEGRATION=1 uv run pytest tests/integration/test_mcp_memory.py -q
+```
 
 ---
 
@@ -142,7 +146,7 @@ CortexMemory implements the **Model Context Protocol (MCP)**, connecting directl
       "command": "uv",
       "args": [
         "--directory",
-        "/Users/supreme/Dev/cortex-memory",
+        "/absolute/path/to/cortex-memory",
         "run",
         "python",
         "-m",
@@ -158,11 +162,11 @@ CortexMemory implements the **Model Context Protocol (MCP)**, connecting directl
 | Tool Name | Description | Key Parameters |
 | :--- | :--- | :--- |
 | `cortex_record_event` | Ingests a tool run, prompt, git commit, or error into Tier 2. | `session_id`, `turn_index`, `event_type`, `payload`, `outcome_status` |
-| `cortex_query_memory` | Hybrid RRF retrieval returning synthesized, token-budgeted context. | `query`, `session_id`, `target_entity`, `max_tokens` |
+| `cortex_query_memory` | Hybrid RRF retrieval returning synthesized, token-budgeted context. | `query`, `session_id`, `target_entity`, `max_tokens`, `temporal_point` |
 | `cortex_check_error_loop` | Checks if a stack trace or error has occurred previously. | `session_id`, `error_output` |
 | `cortex_update_scratchpad` | Sets active goal and hypothesis in Tier 1 Working Memory. | `session_id`, `active_goal`, `current_hypothesis`, `notes` |
 | `cortex_inspect_graph` | Traverses active dependencies for a file or function in Neo4j. | `entity_id` |
-| `cortex_force_consolidation` | Triggers background sleep-cycle distillation on demand. | `limit` |
+| `cortex_force_consolidation` | Triggers background sleep-cycle distillation on demand. | `limit`, `session_id` |
 
 ---
 
