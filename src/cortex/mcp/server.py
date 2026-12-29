@@ -1,26 +1,66 @@
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+import asyncio
+import contextlib
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator, Dict, List, Optional
 from mcp.server.fastmcp import FastMCP
 
 from cortex.config import CortexConfig
 from cortex.core.hashing import compute_content_hash
 from cortex.core.models import EpisodicEvent, EventType, OutcomeStatus
 from cortex.engine.consolidation_daemon import ConsolidationDaemon
+from cortex.engine.consolidation_worker import ConsolidationWorker
+from cortex.engine.reflection import ReflectionProvider
 from cortex.engine.token_budgeter import TokenBudgeter
 from cortex.engine.working_memory import WorkingMemoryManager
 from cortex.storage.neo4j_store import Neo4jGraphStore
 from cortex.storage.postgres_store import PostgresEpisodicStore
 
 
-def create_cortex_mcp_server(config: Optional[CortexConfig] = None) -> FastMCP:
+def create_cortex_mcp_server(
+    config: Optional[CortexConfig] = None,
+    reflection_provider: Optional[ReflectionProvider] = None,
+) -> FastMCP:
     cfg = config or CortexConfig()
-    mcp = FastMCP("cortex-memory")
 
     pg_store = PostgresEpisodicStore(cfg.postgres_url)
     neo4j_store = Neo4jGraphStore(cfg.neo4j_uri, cfg.neo4j_user, cfg.neo4j_password)
     wm_manager = WorkingMemoryManager(cfg)
-    daemon = ConsolidationDaemon(pg_store, neo4j_store, cfg)
+    daemon = ConsolidationDaemon(
+        pg_store,
+        neo4j_store,
+        cfg,
+        reflection_provider=reflection_provider,
+    )
     budgeter = TokenBudgeter(cfg.context_budget_ceiling)
+
+    async def _run_worker_cycle(limit: int = 25) -> int:
+        return await daemon.run_cycle(limit=limit)
+
+    worker = ConsolidationWorker(cfg.postgres_url, _run_worker_cycle)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastMCP) -> AsyncIterator[None]:
+        worker_task: Optional[asyncio.Task[None]] = None
+        try:
+            if daemon.reflection_provider is not None:
+                await pg_store.connect()
+                await neo4j_store.connect()
+                worker_task = asyncio.create_task(
+                    worker.serve(),
+                    name="cortex-consolidation-worker",
+                )
+            yield
+        finally:
+            if worker_task is not None:
+                worker_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await worker_task
+            try:
+                await pg_store.disconnect()
+            finally:
+                await neo4j_store.disconnect()
+
+    mcp = FastMCP("cortex-memory", lifespan=lifespan)
 
     @mcp.tool()
     async def cortex_record_event(
@@ -109,11 +149,17 @@ def create_cortex_mcp_server(config: Optional[CortexConfig] = None) -> FastMCP:
         return await neo4j_store.traverse_dependencies(entity_id)
 
     @mcp.tool()
-    async def cortex_force_consolidation(limit: int = 25) -> Dict[str, Any]:
+    async def cortex_force_consolidation(
+        limit: int = 25,
+        session_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Manually forces background sleep-cycle consolidation."""
         await pg_store.connect()
         await neo4j_store.connect()
-        count = await daemon.run_cycle(limit=limit)
+        if session_id is not None:
+            count = await daemon.run_cycle(limit=limit, session_id=session_id)
+        else:
+            count = await daemon.run_cycle(limit=limit)
         return {"consolidated_count": count}
 
     return mcp

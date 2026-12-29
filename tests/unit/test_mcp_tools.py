@@ -1,8 +1,14 @@
+import asyncio
 from unittest.mock import AsyncMock, patch
 import pytest
 
 from cortex.config import CortexConfig
 from cortex.mcp.server import create_cortex_mcp_server
+
+
+class FakeReflectionProvider:
+    async def reflect(self, episodes):
+        return []
 
 
 def test_mcp_server_initialization():
@@ -90,6 +96,152 @@ async def test_mcp_force_consolidation():
 
     with patch("cortex.storage.postgres_store.PostgresEpisodicStore.connect", new_callable=AsyncMock), \
          patch("cortex.storage.neo4j_store.Neo4jGraphStore.connect", new_callable=AsyncMock), \
-         patch("cortex.engine.consolidation_daemon.ConsolidationDaemon.run_cycle", new_callable=AsyncMock, return_value=5):
+         patch("cortex.engine.consolidation_daemon.ConsolidationDaemon.run_cycle", new_callable=AsyncMock, return_value=5) as mock_run:
         res = await tool.run({"limit": 25})
         assert res["consolidated_count"] == 5
+        mock_run.assert_awaited_once_with(limit=25)
+
+
+@pytest.mark.asyncio
+async def test_mcp_force_consolidation_honors_session_filter():
+    server = create_cortex_mcp_server()
+    tool = server._tool_manager.get_tool("cortex_force_consolidation")
+
+    with patch("cortex.storage.postgres_store.PostgresEpisodicStore.connect", new_callable=AsyncMock), \
+         patch("cortex.storage.neo4j_store.Neo4jGraphStore.connect", new_callable=AsyncMock), \
+         patch("cortex.engine.consolidation_daemon.ConsolidationDaemon.run_cycle", new_callable=AsyncMock, return_value=3) as mock_run:
+        res = await tool.run({"limit": 10, "session_id": "sess_a"})
+        assert res["consolidated_count"] == 3
+        mock_run.assert_awaited_once_with(limit=10, session_id="sess_a")
+
+
+@pytest.mark.asyncio
+async def test_mcp_lifespan_skips_worker_when_reflection_disabled():
+    cfg = CortexConfig(llm_provider="disabled")
+    server = create_cortex_mcp_server(config=cfg)
+    assert server.settings.lifespan is not None
+
+    with patch("cortex.storage.postgres_store.PostgresEpisodicStore.connect", new_callable=AsyncMock) as pg_connect, \
+         patch("cortex.storage.neo4j_store.Neo4jGraphStore.connect", new_callable=AsyncMock) as neo4j_connect, \
+         patch("cortex.storage.postgres_store.PostgresEpisodicStore.disconnect", new_callable=AsyncMock) as pg_disconnect, \
+         patch("cortex.storage.neo4j_store.Neo4jGraphStore.disconnect", new_callable=AsyncMock) as neo4j_disconnect, \
+         patch("cortex.engine.consolidation_worker.ConsolidationWorker.serve", new_callable=AsyncMock) as worker_serve:
+        async with server.settings.lifespan(server):
+            await asyncio.sleep(0)
+            pg_connect.assert_not_awaited()
+            neo4j_connect.assert_not_awaited()
+            worker_serve.assert_not_called()
+
+        pg_disconnect.assert_awaited_once()
+        neo4j_disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_mcp_lifespan_starts_and_cancels_worker_before_store_disconnect():
+    events = []
+    worker_started = asyncio.Event()
+
+    async def fake_pg_connect():
+        events.append("pg.connect")
+
+    async def fake_neo4j_connect():
+        events.append("neo4j.connect")
+
+    async def fake_pg_disconnect():
+        events.append("pg.disconnect")
+
+    async def fake_neo4j_disconnect():
+        events.append("neo4j.disconnect")
+
+    async def fake_serve():
+        events.append("worker.started")
+        worker_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await asyncio.sleep(0)
+            events.append("worker.cancelled")
+            raise
+
+    cfg = CortexConfig(
+        llm_provider="anthropic",
+        llm_model="claude-3-5-haiku-latest",
+        llm_api_key="sk-fake-test-key",
+    )
+    server = create_cortex_mcp_server(config=cfg, reflection_provider=FakeReflectionProvider())
+    assert server.settings.lifespan is not None
+
+    with patch("cortex.storage.postgres_store.PostgresEpisodicStore.connect", side_effect=fake_pg_connect), \
+         patch("cortex.storage.neo4j_store.Neo4jGraphStore.connect", side_effect=fake_neo4j_connect), \
+         patch("cortex.storage.postgres_store.PostgresEpisodicStore.disconnect", side_effect=fake_pg_disconnect), \
+         patch("cortex.storage.neo4j_store.Neo4jGraphStore.disconnect", side_effect=fake_neo4j_disconnect), \
+         patch("cortex.engine.consolidation_worker.ConsolidationWorker.serve", side_effect=fake_serve):
+        async with server.settings.lifespan(server):
+            await asyncio.wait_for(worker_started.wait(), timeout=1.0)
+            assert events == ["pg.connect", "neo4j.connect", "worker.started"]
+
+    assert events == [
+        "pg.connect",
+        "neo4j.connect",
+        "worker.started",
+        "worker.cancelled",
+        "pg.disconnect",
+        "neo4j.disconnect",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_mcp_lifespan_disconnects_stores_when_neo4j_connect_fails():
+    cfg = CortexConfig(
+        llm_provider="anthropic",
+        llm_model="claude-3-5-haiku-latest",
+        llm_api_key="sk-fake-test-key",
+    )
+    server = create_cortex_mcp_server(config=cfg)
+    assert server.settings.lifespan is not None
+
+    with patch("cortex.storage.postgres_store.PostgresEpisodicStore.connect", new_callable=AsyncMock) as pg_connect, \
+         patch("cortex.storage.neo4j_store.Neo4jGraphStore.connect", new_callable=AsyncMock, side_effect=RuntimeError("neo4j down")), \
+         patch("cortex.storage.postgres_store.PostgresEpisodicStore.disconnect", new_callable=AsyncMock) as pg_disconnect, \
+         patch("cortex.storage.neo4j_store.Neo4jGraphStore.disconnect", new_callable=AsyncMock) as neo4j_disconnect, \
+         patch("cortex.engine.consolidation_worker.ConsolidationWorker.serve", new_callable=AsyncMock) as worker_serve:
+        with pytest.raises(RuntimeError, match="neo4j down"):
+            async with server.settings.lifespan(server):
+                pass
+
+        pg_connect.assert_awaited_once()
+        worker_serve.assert_not_called()
+        pg_disconnect.assert_awaited_once()
+        neo4j_disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_mcp_lifespan_enables_worker_with_configured_anthropic_provider():
+    worker_started = asyncio.Event()
+    worker_cancelled = asyncio.Event()
+
+    async def fake_serve():
+        worker_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            worker_cancelled.set()
+            raise
+
+    cfg = CortexConfig(
+        llm_provider="anthropic",
+        llm_model="claude-3-5-haiku-latest",
+        llm_api_key="sk-fake-test-key",
+    )
+    server = create_cortex_mcp_server(config=cfg)
+    assert server.settings.lifespan is not None
+
+    with patch("cortex.storage.postgres_store.PostgresEpisodicStore.connect", new_callable=AsyncMock), \
+         patch("cortex.storage.neo4j_store.Neo4jGraphStore.connect", new_callable=AsyncMock), \
+         patch("cortex.storage.postgres_store.PostgresEpisodicStore.disconnect", new_callable=AsyncMock), \
+         patch("cortex.storage.neo4j_store.Neo4jGraphStore.disconnect", new_callable=AsyncMock), \
+         patch("cortex.engine.consolidation_worker.ConsolidationWorker.serve", side_effect=fake_serve):
+        async with server.settings.lifespan(server):
+            await asyncio.wait_for(worker_started.wait(), timeout=1.0)
+
+    assert worker_cancelled.is_set()
