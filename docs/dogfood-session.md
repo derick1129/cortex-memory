@@ -123,14 +123,14 @@ Error executing tool cortex_query_memory: temporal_point must include an explici
 
 ## Issues and Friction Discovered
 
-### 1. Unit test regression after `642db2c` (Release blocker / fix needed)
+### 1. Unit test regression after `642db2c` (fixed in integration)
 
 Running `uv run pytest tests/unit/test_postgres_sql.py tests/unit/test_mcp_tools.py -q` after cherry-picking `642db2c` produced **1 failed, 48 passed**:
 
 - **Failing test:** `tests/unit/test_postgres_sql.py::test_connect_and_disconnect` (line 57)
 - **Error:** `TypeError: object AsyncMock can't be used in 'await' expression` at `src/cortex/storage/postgres_store.py:181`
 - **Root cause:** The test patches `asyncpg.create_pool` with `return_value=AsyncMock()` (a non-awaitable mock object). On `b03c711`, the buggy `if inspect.iscoroutine(pool):` branch silently skipped awaiting that mock, masking the production bug.
-- **Suggested fix (not applied in this docs-only slice):** Patch `asyncpg.create_pool` with an `AsyncMock(return_value=mock_pool)` or an awaitable double matching `asyncpg.pool.Pool`.
+- **Resolution:** Commit `4cceab5` uses an awaitable test double and checks that concurrent calls initialize exactly one pool.
 
 ### 2. Heavy Neo4j driver warning output on fresh/empty graphs
 
