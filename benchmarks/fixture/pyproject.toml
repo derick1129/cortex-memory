@@ -1,0 +1,6 @@
+[project]
+name = "billing-ledger-fixture"
+version = "0.1.0"
+description = "Synthetic stdlib-only billing service used by the CortexMemory refactor benchmark"
+requires-python = ">=3.12"
+dependencies = []
