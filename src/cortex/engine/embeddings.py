@@ -312,7 +312,10 @@ async def prepare_embedder(embedder: Optional[Embedder]) -> None:
         return
     result = prepare_fn()
     if inspect.isawaitable(result):
-        await result
+        try:
+            await asyncio.wait_for(result, timeout=120.0)
+        except TimeoutError:
+            raise EmbeddingError("Embedding model preparation timed out.") from None
 
 
 def build_embedder(
