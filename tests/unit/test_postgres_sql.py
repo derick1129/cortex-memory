@@ -600,3 +600,28 @@ async def test_find_related_failures_empty_inputs_and_validation():
             await store.find_related_failures("a" * 64, "src/app.py", cutoff, limit=bad_limit)
 
     mock_pool.acquire.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_count_unconsolidated_supports_process_and_session_scope():
+    store = PostgresEpisodicStore(postgres_url="postgresql://localhost/dummy", query_timeout=3.0)
+    mock_conn = AsyncMock()
+    mock_conn.fetchval.return_value = 4
+    _attach_pool(store, mock_conn)
+
+    assert store.is_connected is True
+    assert await store.count_unconsolidated() == 4
+    args, kwargs = mock_conn.fetchval.call_args
+    assert "COUNT(*)" in args[0]
+    assert "WHERE NOT consolidated" in args[0]
+    assert "session_id" not in args[0]
+    assert kwargs["timeout"] == 3.0
+
+    mock_conn.fetchval.reset_mock()
+    mock_conn.fetchval.return_value = 2
+    assert await store.count_unconsolidated(session_id="sess_a") == 2
+    args2, kwargs2 = mock_conn.fetchval.call_args
+    assert "WHERE NOT consolidated" in args2[0]
+    assert "session_id = $1" in args2[0]
+    assert args2[1:] == ("sess_a",)
+    assert kwargs2["timeout"] == 3.0

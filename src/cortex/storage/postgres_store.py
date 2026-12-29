@@ -175,6 +175,10 @@ class PostgresEpisodicStore:
         async with ctx as conn:
             yield conn
 
+    @property
+    def is_connected(self) -> bool:
+        return self._pool is not None
+
     async def connect(self) -> None:
         async with self._connect_lock:
             if self._pool is None:
@@ -313,6 +317,29 @@ class PostgresEpisodicStore:
                 session_id,
                 content_hash,
             )
+            return int(row or 0)
+
+    async def count_unconsolidated(self, session_id: Optional[str] = None) -> int:
+        """Return count of unconsolidated episodic events, optionally scoped to a session."""
+        async with self._acquire() as conn:
+            if session_id is not None:
+                row = await conn.fetchval(
+                    """
+                    SELECT COUNT(*) FROM episodic_events
+                    WHERE NOT consolidated
+                      AND session_id = $1
+                    """,
+                    session_id,
+                    timeout=self.query_timeout,
+                )
+            else:
+                row = await conn.fetchval(
+                    """
+                    SELECT COUNT(*) FROM episodic_events
+                    WHERE NOT consolidated
+                    """,
+                    timeout=self.query_timeout,
+                )
             return int(row or 0)
 
     @contextlib.asynccontextmanager

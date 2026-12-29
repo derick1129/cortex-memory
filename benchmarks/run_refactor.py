@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 PERCENTILE_METHOD = "linear_interpolation_r7"
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -36,6 +36,10 @@ DEFAULT_SANDBOX_MAX_OUTPUT_BYTES = 65536
 DEFAULT_POSTGRES_IMAGE = "postgres:16-alpine"
 DEFAULT_NEO4J_IMAGE = "neo4j:5.26-community"
 DEFAULT_STORE_READINESS_TIMEOUT_SECONDS = 60.0
+CONSOLIDATION_TELEMETRY_URI = "cortex://telemetry/consolidation"
+CONSOLIDATION_TELEMETRY_TEMPLATE = "cortex://telemetry/consolidation/{session_id}"
+DEFAULT_CONSOLIDATION_SETTLE_TIMEOUT_SECONDS = 10.0
+DEFAULT_CONSOLIDATION_SETTLE_POLL_INTERVAL_SECONDS = 0.25
 SHARED_DEFAULT_PASSWORD = "cortex_secure_password"
 SHARED_DEFAULT_HOSTS = {"localhost", "127.0.0.1", "::1", "cortex-postgres", "cortex-neo4j", "neo4j"}
 VALID_EVENT_TYPES = {"tool_call", "user_prompt", "git_commit", "test_failure", "file_edit"}
@@ -1058,9 +1062,10 @@ class InMemoryFakeMemoryClient:
 class StdioMcpMemoryClient:
     """MCP stdio client compatible with both pre- and post-Tasks-12/14 server schemas."""
 
-    # Real MCP servers do not yet expose confirmed LLM usage telemetry for manual or automatic listener calls.
+    # Class defaults remain False until connect() verifies the server exposes the read-only telemetry resource.
     tracks_automatic_consolidation: bool = False
     consolidation_telemetry_confirmed: bool = False
+    supports_consolidation_telemetry_resource: bool = False
 
     def __init__(self, command: str, args: Sequence[str], env: Mapping[str, str] | None = None) -> None:
         self.command = command
@@ -1069,6 +1074,8 @@ class StdioMcpMemoryClient:
         self._stack: AsyncExitStack | None = None
         self._session: Any = None
         self._tool_props: dict[str, set[str]] = {}
+        self._resource_uris: set[str] = set()
+        self._resource_templates: set[str] = set()
 
     async def connect(self) -> None:
         from mcp import ClientSession, StdioServerParameters
@@ -1086,6 +1093,52 @@ class StdioMcpMemoryClient:
             tool.name: set((tool.inputSchema or {}).get("properties", {}).keys())
             for tool in listed.tools
         }
+        self._resource_uris = set()
+        self._resource_templates = set()
+        if callable(getattr(self._session, "list_resources", None)):
+            try:
+                listed_resources = await self._session.list_resources()
+                self._resource_uris = {
+                    str(res.uri) for res in getattr(listed_resources, "resources", [])
+                }
+            except Exception:
+                self._resource_uris = set()
+        if callable(getattr(self._session, "list_resource_templates", None)):
+            try:
+                listed_templates = await self._session.list_resource_templates()
+                self._resource_templates = {
+                    str(tpl.uriTemplate) for tpl in getattr(listed_templates, "resourceTemplates", [])
+                }
+            except Exception:
+                self._resource_templates = set()
+        has_telemetry_resource = (
+            CONSOLIDATION_TELEMETRY_URI in self._resource_uris
+            or CONSOLIDATION_TELEMETRY_TEMPLATE in self._resource_templates
+        )
+        self.supports_consolidation_telemetry_resource = has_telemetry_resource
+        self.tracks_automatic_consolidation = has_telemetry_resource
+        self.consolidation_telemetry_confirmed = has_telemetry_resource
+
+    async def read_consolidation_telemetry(self, session_id: str | None = None) -> dict[str, Any] | None:
+        """Read the server's read-only process-scoped consolidation telemetry resource."""
+        await self.connect()
+        if session_id and CONSOLIDATION_TELEMETRY_TEMPLATE in self._resource_templates:
+            uri = f"{CONSOLIDATION_TELEMETRY_URI}/{quote(session_id, safe='')}"
+        elif CONSOLIDATION_TELEMETRY_URI in self._resource_uris:
+            uri = CONSOLIDATION_TELEMETRY_URI
+        else:
+            return None
+        from pydantic import AnyUrl
+
+        result = await self._session.read_resource(AnyUrl(uri))
+        contents = getattr(result, "contents", None) or []
+        for item in contents:
+            text = getattr(item, "text", None)
+            if isinstance(text, str) and text.strip():
+                decoded = json.loads(text)
+                if isinstance(decoded, dict):
+                    return decoded
+        return None
 
     async def close(self) -> None:
         if self._stack is not None:
@@ -1546,7 +1599,7 @@ def build_definitions(cache_accounting_mode: str = "inclusive") -> dict[str, str
         "cache_accounting_mode": cache_accounting_mode,
         "input_tokens": cache_desc,
         "output_tokens": "Provider-reported completion/output tokens for the turn.",
-        "consolidation_tokens": "Background reflection model usage (manual and automatic calls) recorded separately; marked incomplete/unconfirmed and excluded from total comparisons until confirmed telemetry exists for both manual and automatic calls.",
+        "consolidation_tokens": "Background reflection model usage (manual and automatic calls) recorded separately via the read-only cortex://telemetry/consolidation MCP resource; marked incomplete/unconfirmed and excluded from total comparisons when usage is unavailable, calls fail, or session episodes remain pending.",
         "sandbox_execution": "All agent run_tests calls and command_exit_zero checkpoints execute inside a disposable Docker container with --network none, --read-only, fixture-only :ro mount, no inherited secrets, bounded resources, and timeout; fails closed if unavailable.",
         "store_isolation": "Each live CortexMemory arm provisions disposable isolated Postgres and Neo4j containers with ephemeral credentials, refuses shared defaults, and guarantees failure-safe cleanup.",
         "ttft_ms": "Monotonic wall-clock milliseconds from request dispatch to first streamed token; null when non-streaming or unobserved.",
@@ -1858,6 +1911,201 @@ def _sum_optional(values: Sequence[int | None]) -> int | None:
     return int(sum(v for v in values if v is not None))
 
 
+def _is_non_negative_int(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and value >= 0
+
+
+def _optional_non_negative_int(value: Any) -> int | None:
+    return int(value) if _is_non_negative_int(value) else None
+
+
+def _consolidation_effective_input_tokens(
+    consol: Mapping[str, Any],
+    cache_accounting_mode: str,
+) -> int | None:
+    raw_in = consol.get("input_tokens")
+    if raw_in is None:
+        return None
+    if cache_accounting_mode == "inclusive":
+        return int(raw_in)
+    total = int(raw_in)
+    cr = consol.get("cache_read_input_tokens")
+    cc = consol.get("cache_creation_input_tokens")
+    if cr is not None:
+        total += int(cr)
+    if cc is not None:
+        total += int(cc)
+    return total
+
+
+def _apply_consolidation_telemetry_snapshot(
+    consolidation: dict[str, Any],
+    snapshot: Mapping[str, Any] | None,
+    *,
+    events_recorded: int,
+    consolidation_model: str | None,
+    consolidation_provider: str | None,
+) -> None:
+    """Apply authoritative process-scoped resource counters without double counting manual tool data."""
+    reasons: list[str] = []
+
+    def _add_reason(reason: str) -> None:
+        if reason not in reasons:
+            reasons.append(reason)
+
+    consolidation["telemetry_source"] = "mcp_resource"
+    if snapshot is None:
+        consolidation["telemetry_status"] = "incomplete"
+        consolidation["automatic_calls_tracked"] = False
+        consolidation["automatic_calls"] = None
+        for key in (
+            "input_tokens",
+            "output_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+            "manual_input_tokens",
+            "manual_output_tokens",
+            "manual_cache_read_input_tokens",
+            "manual_cache_creation_input_tokens",
+            "automatic_input_tokens",
+            "automatic_output_tokens",
+            "automatic_cache_read_input_tokens",
+            "automatic_cache_creation_input_tokens",
+            "cost_usd",
+        ):
+            consolidation[key] = None
+        _add_reason("consolidation_telemetry_resource_unavailable")
+        consolidation["incomplete_reasons"] = reasons
+        return
+
+    if snapshot.get("schema_version") != 1:
+        _add_reason("consolidation_telemetry_schema_unsupported")
+    if snapshot.get("scope") != "process":
+        _add_reason("consolidation_telemetry_scope_invalid")
+
+    if snapshot.get("provider") is not None:
+        consolidation["provider"] = snapshot.get("provider")
+    elif consolidation_provider is not None:
+        consolidation["provider"] = consolidation_provider
+    if snapshot.get("model") is not None:
+        consolidation["model"] = snapshot.get("model")
+    elif consolidation_model is not None:
+        consolidation["model"] = consolidation_model
+
+    auto_tracked = snapshot.get("automatic_calls_tracked") is True
+    consolidation["automatic_calls_tracked"] = auto_tracked
+    if not auto_tracked:
+        _add_reason("automatic_consolidation_telemetry_unavailable")
+
+    for count_key in (
+        "manual_calls",
+        "automatic_calls",
+        "calls",
+        "failed_calls",
+        "batch_failures",
+        "usage_unavailable_calls",
+        "in_flight_calls",
+        "events_consolidated",
+    ):
+        val = snapshot.get(count_key)
+        if _is_non_negative_int(val):
+            consolidation[count_key] = int(val)
+        elif count_key == "automatic_calls":
+            consolidation[count_key] = None
+
+    muts = snapshot.get("graph_mutations")
+    if isinstance(muts, Mapping):
+        consolidation["graph_mutations"] = {
+            k: int(muts.get(k, 0) or 0) if _is_non_negative_int(muts.get(k, 0)) else 0
+            for k in ("added", "updated", "invalidated", "noop")
+        }
+
+    pending_raw = snapshot.get("pending_episodes")
+    pending = int(pending_raw) if _is_non_negative_int(pending_raw) else None
+    settled = snapshot.get("settled")
+    consolidation["pending_episodes"] = pending
+    consolidation["settled"] = settled if isinstance(settled, bool) else None
+
+    for ir in snapshot.get("incomplete_reasons") or []:
+        ir_str = str(ir)
+        # When zero events were recorded and usage is clean, missing DB pending count is harmless.
+        if (
+            events_recorded == 0
+            and pending is None
+            and ir_str == "pending_episode_count_unavailable"
+            and snapshot.get("usage_complete") is True
+            and int(consolidation.get("in_flight_calls") or 0) == 0
+        ):
+            continue
+        _add_reason(ir_str)
+
+    if int(consolidation.get("failed_calls") or 0) > 0 or int(consolidation.get("batch_failures") or 0) > 0:
+        _add_reason("consolidation_call_failed")
+    if int(consolidation.get("usage_unavailable_calls") or 0) > 0:
+        _add_reason("provider_usage_unavailable")
+    if int(consolidation.get("in_flight_calls") or 0) > 0:
+        _add_reason("consolidation_in_flight")
+
+    if events_recorded > 0:
+        if pending is None:
+            _add_reason("pending_episode_count_unavailable")
+        elif pending > 0 or settled is not True:
+            _add_reason("pending_episodes_unsettled")
+    elif pending is not None and pending > 0:
+        _add_reason("pending_episodes_unsettled")
+
+    for src_key in (
+        "manual_input_tokens",
+        "manual_output_tokens",
+        "manual_cache_read_input_tokens",
+        "manual_cache_creation_input_tokens",
+        "automatic_input_tokens",
+        "automatic_output_tokens",
+        "automatic_cache_read_input_tokens",
+        "automatic_cache_creation_input_tokens",
+    ):
+        consolidation[src_key] = _optional_non_negative_int(snapshot.get(src_key))
+
+    in_tok = _optional_non_negative_int(snapshot.get("input_tokens"))
+    out_tok = _optional_non_negative_int(snapshot.get("output_tokens"))
+    cr_tok = _optional_non_negative_int(snapshot.get("cache_read_input_tokens"))
+    cc_tok = _optional_non_negative_int(snapshot.get("cache_creation_input_tokens"))
+
+    if in_tok is None or out_tok is None:
+        _add_reason("missing_consolidation_tokens")
+
+    zero_event_clean = (
+        events_recorded == 0
+        and pending in (None, 0)
+        and snapshot.get("usage_complete") is True
+        and int(consolidation.get("in_flight_calls") or 0) == 0
+        and snapshot.get("telemetry_status") in {"complete", "unconfirmed"}
+    )
+    if snapshot.get("telemetry_status") != "complete" and not zero_event_clean:
+        _add_reason("consolidation_telemetry_incomplete")
+
+    if not reasons:
+        consolidation["telemetry_status"] = "complete"
+        consolidation["input_tokens"] = in_tok
+        consolidation["output_tokens"] = out_tok
+        consolidation["cache_read_input_tokens"] = cr_tok if cr_tok is not None else 0
+        consolidation["cache_creation_input_tokens"] = cc_tok if cc_tok is not None else 0
+        consolidation["incomplete_reasons"] = []
+        if int(consolidation.get("calls") or 0) == 0:
+            consolidation["cost_usd"] = 0.0
+        else:
+            # Leave cost_usd for summarize_runs to compute from configured pricing (never fabricate rates).
+            consolidation["cost_usd"] = None
+    else:
+        consolidation["telemetry_status"] = "incomplete"
+        consolidation["input_tokens"] = None
+        consolidation["output_tokens"] = None
+        consolidation["cache_read_input_tokens"] = None
+        consolidation["cache_creation_input_tokens"] = None
+        consolidation["cost_usd"] = None
+        consolidation["incomplete_reasons"] = reasons
+
+
 def _turn_effective_input_tokens(turn: Mapping[str, Any], cache_accounting_mode: str) -> int | None:
     raw_in = turn.get("input_tokens")
     if raw_in is None:
@@ -2101,7 +2349,7 @@ def summarize_runs(
                 for t in cortex.get("turns", [])
             )
             consol = cortex.get("consolidation") or {}
-            c_consol_in = int(consol.get("input_tokens") or 0)
+            c_consol_in = _consolidation_effective_input_tokens(consol, cache_accounting_mode) or 0
             c_total_in = c_hot_in + c_consol_in
 
             hot_pct = ((b_in - c_hot_in) / b_in * 100.0) if b_in > 0 else None
@@ -2353,6 +2601,8 @@ async def _run_single_arm(
     consolidation_provider: str | None,
     timeout_seconds: float,
     max_turns: int | None,
+    consolidation_settle_timeout_seconds: float = DEFAULT_CONSOLIDATION_SETTLE_TIMEOUT_SECONDS,
+    consolidation_settle_poll_interval_seconds: float = DEFAULT_CONSOLIDATION_SETTLE_POLL_INTERVAL_SECONDS,
 ) -> dict[str, Any]:
     run_uid = uuid.uuid4().hex[:8]
     session_id = f"bench-p{pair_id}-{arm}-{run_uid}"
@@ -2412,6 +2662,8 @@ async def _run_single_arm(
 
     effective_max_tokens = min(memory_max_tokens, context_budget_ceiling)
     client_tracks_auto = False
+    has_telemetry_resource = False
+    events_recorded = 0
 
     try:
         if arm == "cortex":
@@ -2454,9 +2706,23 @@ async def _run_single_arm(
                     "cleanup_succeeded": None,
                 }
 
+            await memory_client.connect()
+            has_telemetry_resource = bool(
+                getattr(memory_client, "supports_consolidation_telemetry_resource", False)
+            )
             client_tracks_auto = bool(getattr(memory_client, "tracks_automatic_consolidation", False))
             client_telemetry_confirmed = bool(getattr(memory_client, "consolidation_telemetry_confirmed", False))
-            if client_tracks_auto and client_telemetry_confirmed:
+            if has_telemetry_resource:
+                consolidation = empty_consolidation_usage(
+                    model=consolidation_model,
+                    provider=consolidation_provider,
+                    telemetry_status="unconfirmed",
+                    telemetry_source="mcp_resource",
+                    automatic_calls_tracked=client_tracks_auto,
+                    automatic_calls=0 if client_tracks_auto else None,
+                    incomplete_reasons=["consolidation_telemetry_unconfirmed"],
+                )
+            elif client_tracks_auto and client_telemetry_confirmed:
                 consolidation = empty_consolidation_usage(
                     model=consolidation_model,
                     provider=consolidation_provider,
@@ -2467,7 +2733,7 @@ async def _run_single_arm(
                     incomplete_reasons=[],
                 )
             else:
-                reasons: list[str] = []
+                reasons = []
                 if not client_tracks_auto:
                     reasons.append("automatic_consolidation_telemetry_unavailable")
                 if not client_telemetry_confirmed:
@@ -2481,8 +2747,6 @@ async def _run_single_arm(
                     automatic_calls=0 if client_tracks_auto else None,
                     incomplete_reasons=reasons,
                 )
-
-            await memory_client.connect()
 
         for turn_spec in turns_spec:
             turn_num = int(turn_spec["turn"])
@@ -2561,6 +2825,7 @@ async def _run_single_arm(
                         target_entity=target_entity,
                     )
                     ingest_ms = (time.perf_counter() - i_start) * 1000.0
+                    events_recorded += 1
                     memory_events_log.append(
                         {
                             "tool": "cortex_record_event",
@@ -2586,82 +2851,83 @@ async def _run_single_arm(
                     c_start = time.perf_counter()
                     c_res = await memory_client.force_consolidation(limit=25, session_id=session_id)
                     c_ms = (time.perf_counter() - c_start) * 1000.0
-                    consolidation["calls"] = int(consolidation["calls"]) + 1
-                    consolidation["manual_calls"] = int(consolidation["manual_calls"]) + 1
                     consolidation["latency_ms"] = float(consolidation["latency_ms"] or 0.0) + c_ms
-                    ev_count = int(
-                        c_res.get("events_consolidated", c_res.get("consolidated_count", 0)) or 0
-                    )
-                    consolidation["events_consolidated"] = int(consolidation["events_consolidated"]) + ev_count
-                    muts = c_res.get("graph_mutations") or {}
-                    for k in ("added", "updated", "invalidated", "noop"):
-                        consolidation["graph_mutations"][k] += int(muts.get(k, 0) or 0)
+                    if not has_telemetry_resource:
+                        consolidation["calls"] = int(consolidation["calls"]) + 1
+                        consolidation["manual_calls"] = int(consolidation["manual_calls"]) + 1
+                        ev_count = int(
+                            c_res.get("events_consolidated", c_res.get("consolidated_count", 0)) or 0
+                        )
+                        consolidation["events_consolidated"] = int(consolidation["events_consolidated"]) + ev_count
+                        muts = c_res.get("graph_mutations") or {}
+                        for k in ("added", "updated", "invalidated", "noop"):
+                            consolidation["graph_mutations"][k] += int(muts.get(k, 0) or 0)
 
-                    usage = c_res.get("llm_usage") or c_res.get("usage")
-                    has_manual_usage = (
-                        isinstance(usage, Mapping)
-                        and usage.get("input_tokens") is not None
-                        and usage.get("output_tokens") is not None
-                    )
-                    if has_manual_usage:
-                        assert isinstance(usage, Mapping)
-                        consolidation["manual_input_tokens"] = int(
-                            consolidation["manual_input_tokens"] or 0
-                        ) + int(usage["input_tokens"])
-                        consolidation["manual_output_tokens"] = int(
-                            consolidation["manual_output_tokens"] or 0
-                        ) + int(usage["output_tokens"])
-                    else:
-                        _mark_consolidation_incomplete("missing_consolidation_tokens")
+                        usage = c_res.get("llm_usage") or c_res.get("usage")
+                        has_manual_usage = (
+                            isinstance(usage, Mapping)
+                            and usage.get("input_tokens") is not None
+                            and usage.get("output_tokens") is not None
+                        )
+                        if has_manual_usage:
+                            assert isinstance(usage, Mapping)
+                            consolidation["manual_input_tokens"] = int(
+                                consolidation["manual_input_tokens"] or 0
+                            ) + int(usage["input_tokens"])
+                            consolidation["manual_output_tokens"] = int(
+                                consolidation["manual_output_tokens"] or 0
+                            ) + int(usage["output_tokens"])
+                        else:
+                            _mark_consolidation_incomplete("missing_consolidation_tokens")
 
-                    auto_calls_reported = c_res.get("automatic_calls")
-                    auto_usage = c_res.get("automatic_usage")
-                    if auto_calls_reported is not None:
-                        consolidation["automatic_calls"] = int(auto_calls_reported)
-                        if int(auto_calls_reported) > 0:
-                            has_auto_usage = (
-                                isinstance(auto_usage, Mapping)
-                                and auto_usage.get("input_tokens") is not None
-                                and auto_usage.get("output_tokens") is not None
-                            )
-                            if has_auto_usage:
-                                assert isinstance(auto_usage, Mapping)
-                                consolidation["automatic_input_tokens"] = int(
-                                    consolidation["automatic_input_tokens"] or 0
-                                ) + int(auto_usage["input_tokens"])
-                                consolidation["automatic_output_tokens"] = int(
-                                    consolidation["automatic_output_tokens"] or 0
-                                ) + int(auto_usage["output_tokens"])
-                            else:
-                                _mark_consolidation_incomplete("missing_automatic_consolidation_tokens")
+                        auto_calls_reported = c_res.get("automatic_calls")
+                        auto_usage = c_res.get("automatic_usage")
+                        if auto_calls_reported is not None:
+                            consolidation["automatic_calls"] = int(auto_calls_reported)
+                            if int(auto_calls_reported) > 0:
+                                has_auto_usage = (
+                                    isinstance(auto_usage, Mapping)
+                                    and auto_usage.get("input_tokens") is not None
+                                    and auto_usage.get("output_tokens") is not None
+                                )
+                                if has_auto_usage:
+                                    assert isinstance(auto_usage, Mapping)
+                                    consolidation["automatic_input_tokens"] = int(
+                                        consolidation["automatic_input_tokens"] or 0
+                                    ) + int(auto_usage["input_tokens"])
+                                    consolidation["automatic_output_tokens"] = int(
+                                        consolidation["automatic_output_tokens"] or 0
+                                    ) + int(auto_usage["output_tokens"])
+                                else:
+                                    _mark_consolidation_incomplete("missing_automatic_consolidation_tokens")
 
-                    if not client_tracks_auto or c_res.get("telemetry_confirmed") is not True:
-                        if not client_tracks_auto:
-                            _mark_consolidation_incomplete("automatic_consolidation_telemetry_unavailable")
-                        elif c_res.get("telemetry_confirmed") is not True:
-                            _mark_consolidation_incomplete("consolidation_telemetry_unconfirmed")
+                        if not client_tracks_auto or c_res.get("telemetry_confirmed") is not True:
+                            if not client_tracks_auto:
+                                _mark_consolidation_incomplete("automatic_consolidation_telemetry_unavailable")
+                            elif c_res.get("telemetry_confirmed") is not True:
+                                _mark_consolidation_incomplete("consolidation_telemetry_unconfirmed")
 
-                    if consolidation["telemetry_status"] == "complete":
-                        assert isinstance(usage, Mapping)
-                        for uk in (
-                            "input_tokens",
-                            "output_tokens",
-                            "cache_read_input_tokens",
-                            "cache_creation_input_tokens",
-                        ):
-                            add_val = int(usage.get(uk) or 0)
-                            if isinstance(auto_usage, Mapping):
-                                add_val += int(auto_usage.get(uk) or 0)
-                            if consolidation[uk] is not None:
-                                consolidation[uk] = int(consolidation[uk]) + add_val
-                        call_cost = usage.get("cost_usd")
-                        auto_cost = auto_usage.get("cost_usd") if isinstance(auto_usage, Mapping) else 0.0
-                        if call_cost is not None and auto_cost is not None and consolidation["cost_usd"] is not None:
-                            consolidation["cost_usd"] = float(consolidation["cost_usd"]) + float(call_cost) + float(
-                                auto_cost
-                            )
-                        elif consolidation_model is not None and consolidation_provider not in {None, "disabled"}:
-                            consolidation["cost_usd"] = None
+                        if consolidation["telemetry_status"] == "complete":
+                            assert isinstance(usage, Mapping)
+                            for uk in (
+                                "input_tokens",
+                                "output_tokens",
+                                "cache_read_input_tokens",
+                                "cache_creation_input_tokens",
+                            ):
+                                add_val = int(usage.get(uk) or 0)
+                                if isinstance(auto_usage, Mapping):
+                                    add_val += int(auto_usage.get(uk) or 0)
+                                if consolidation[uk] is not None:
+                                    consolidation[uk] = int(consolidation[uk]) + add_val
+                            call_cost = usage.get("cost_usd")
+                            auto_cost = auto_usage.get("cost_usd") if isinstance(auto_usage, Mapping) else 0.0
+                            if call_cost is not None and auto_cost is not None and consolidation["cost_usd"] is not None:
+                                consolidation["cost_usd"] = float(consolidation["cost_usd"]) + float(call_cost) + float(
+                                    auto_cost
+                                )
+                            elif consolidation_model is not None and consolidation_provider not in {None, "disabled"}:
+                                consolidation["cost_usd"] = None
 
             assertion_outcomes = [
                 evaluate_checkpoint(
@@ -2710,6 +2976,44 @@ async def _run_single_arm(
         status = "failed"
         run_error = f"{type(exc).__name__}: {exc}"
     finally:
+        if arm == "cortex" and memory_client is not None and has_telemetry_resource:
+            read_telemetry = getattr(memory_client, "read_consolidation_telemetry", None)
+            snapshot: dict[str, Any] | None = None
+            if callable(read_telemetry):
+                deadline = time.monotonic() + max(0.0, float(consolidation_settle_timeout_seconds))
+                poll_interval = max(0.01, float(consolidation_settle_poll_interval_seconds))
+                try:
+                    while True:
+                        snapshot = await read_telemetry(session_id=session_id)
+                        if snapshot is None:
+                            break
+                        in_flight = int(snapshot.get("in_flight_calls") or 0)
+                        pending_raw = snapshot.get("pending_episodes")
+                        pending_val = int(pending_raw) if _is_non_negative_int(pending_raw) else None
+                        failed_now = (
+                            int(snapshot.get("failed_calls") or 0) > 0
+                            or int(snapshot.get("batch_failures") or 0) > 0
+                            or int(snapshot.get("usage_unavailable_calls") or 0) > 0
+                        )
+                        is_settled = (
+                            (pending_val == 0 and in_flight == 0 and snapshot.get("settled") is True)
+                            or (events_recorded == 0 and pending_val is None and in_flight == 0)
+                        )
+                        if is_settled or (failed_now and in_flight == 0):
+                            break
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        await asyncio.sleep(min(poll_interval, remaining))
+                except Exception:
+                    snapshot = None
+            _apply_consolidation_telemetry_snapshot(
+                consolidation,
+                snapshot,
+                events_recorded=events_recorded,
+                consolidation_model=consolidation_model,
+                consolidation_provider=consolidation_provider,
+            )
         close_err: str | None = None
         if memory_client is not None:
             try:
@@ -2771,6 +3075,8 @@ async def run_benchmark(
     context_budget_ceiling: int | None = None,
     consolidation_model: str | None = None,
     consolidation_provider: str | None = None,
+    consolidation_settle_timeout_seconds: float = DEFAULT_CONSOLIDATION_SETTLE_TIMEOUT_SECONDS,
+    consolidation_settle_poll_interval_seconds: float = DEFAULT_CONSOLIDATION_SETTLE_POLL_INTERVAL_SECONDS,
     pricing: Mapping[str, Mapping[str, float]] | None = None,
     timeout_seconds: float = 120.0,
     max_turns: int | None = None,
@@ -2836,6 +3142,8 @@ async def run_benchmark(
                     consolidation_provider=consolidation_provider,
                     timeout_seconds=timeout_seconds,
                     max_turns=max_turns,
+                    consolidation_settle_timeout_seconds=consolidation_settle_timeout_seconds,
+                    consolidation_settle_poll_interval_seconds=consolidation_settle_poll_interval_seconds,
                 )
                 runs.append(run_result)
     finally:
@@ -2981,6 +3289,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_STORE_READINESS_TIMEOUT_SECONDS,
         help="Startup readiness timeout per disposable Postgres/Neo4j container.",
     )
+    parser.add_argument(
+        "--consolidation-settle-timeout-seconds",
+        type=float,
+        default=DEFAULT_CONSOLIDATION_SETTLE_TIMEOUT_SECONDS,
+        help="Bounded wait for pending session episodes to consolidate before reading final telemetry.",
+    )
     parser.add_argument("--output", type=Path, required=True, help="Output JSON path for raw benchmark results.")
     parser.add_argument(
         "--sanitize-summary-out",
@@ -3114,6 +3428,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             context_budget_ceiling=args.context_budget_ceiling,
             consolidation_model=args.consolidation_model,
             consolidation_provider=args.consolidation_provider,
+            consolidation_settle_timeout_seconds=args.consolidation_settle_timeout_seconds,
             pricing=pricing,
             timeout_seconds=args.timeout_seconds,
             max_turns=args.max_turns,

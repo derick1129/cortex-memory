@@ -1,14 +1,24 @@
 import asyncio
 from datetime import datetime, timezone
+import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import UUID
 import pytest
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp.shared.memory import create_connected_server_and_client_session
+from pydantic import AnyUrl
 
 from cortex.config import CortexConfig
 from cortex.core.hashing import compute_content_hash
+from cortex.core.models import EpisodicEvent, EventType, OutcomeStatus
 from cortex.engine.consolidation_daemon import ConsolidationResult
-from cortex.mcp.server import create_cortex_mcp_server
+from cortex.engine.reflection import AnthropicReflectionProvider
+from cortex.mcp.server import (
+    CONSOLIDATION_TELEMETRY_TEMPLATE,
+    CONSOLIDATION_TELEMETRY_URI,
+    create_cortex_mcp_server,
+)
 
 
 class FakeReflectionProvider:
@@ -417,3 +427,176 @@ async def test_mcp_lifespan_enables_worker_with_configured_anthropic_provider():
             await asyncio.wait_for(worker_started.wait(), timeout=1.0)
 
     assert worker_cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_mcp_exposes_read_only_telemetry_resources_without_extra_tools_or_secrets():
+    secret_payload = "TOP_SECRET_EPISODE_SOURCE_CODE_SENTINEL"
+    secret_api_key = "sk-ant-super-secret-do-not-leak"
+    ep_manual = EpisodicEvent(
+        event_id=UUID("00000000-0000-0000-0000-000000000101"),
+        session_id="sess_tel",
+        turn_index=1,
+        event_type=EventType.FILE_EDIT,
+        target_entity="src/a.py",
+        payload={"diff": secret_payload},
+        outcome_status=OutcomeStatus.SUCCESS,
+    )
+    ep_auto = EpisodicEvent(
+        event_id=UUID("00000000-0000-0000-0000-000000000102"),
+        session_id="sess_tel",
+        turn_index=2,
+        event_type=EventType.FILE_EDIT,
+        target_entity="src/b.py",
+        payload={"diff": secret_payload},
+        outcome_status=OutcomeStatus.SUCCESS,
+    )
+
+    call_idx = 0
+
+    class _FakeMessages:
+        async def create(self, **kwargs):
+            nonlocal call_idx
+            call_idx += 1
+            ep = ep_manual if call_idx == 1 else ep_auto
+            raw = json.dumps(
+                [
+                    {
+                        "event_id": str(ep.event_id),
+                        "instructions": [{"action": "NOOP", "target_type": "NODE", "reasoning": secret_payload}],
+                    }
+                ]
+            )
+            return SimpleNamespace(
+                content=[SimpleNamespace(type="text", text=raw)],
+                usage=SimpleNamespace(
+                    input_tokens=100 if call_idx == 1 else 60,
+                    output_tokens=20 if call_idx == 1 else 15,
+                    cache_read_input_tokens=10 if call_idx == 1 else 5,
+                    cache_creation_input_tokens=4 if call_idx == 1 else 2,
+                ),
+            )
+
+    provider = AnthropicReflectionProvider(
+        model="fake-anthropic-model",
+        api_key=secret_api_key,
+        client=SimpleNamespace(messages=_FakeMessages()),
+    )
+    cfg = CortexConfig(
+        llm_provider="anthropic",
+        llm_model="fake-anthropic-model",
+        llm_api_key=secret_api_key,
+        postgres_url="postgresql://secret_user:secret_pass@127.0.0.1:5432/cortex",
+    )
+    server = create_cortex_mcp_server(config=cfg, reflection_provider=provider, embedder=FakeEmbedder())
+
+    with patch("cortex.storage.postgres_store.PostgresEpisodicStore.connect", new_callable=AsyncMock), \
+         patch("cortex.storage.neo4j_store.Neo4jGraphStore.connect", new_callable=AsyncMock), \
+         patch("cortex.storage.postgres_store.PostgresEpisodicStore.disconnect", new_callable=AsyncMock), \
+         patch("cortex.storage.neo4j_store.Neo4jGraphStore.disconnect", new_callable=AsyncMock), \
+         patch("cortex.mcp.server._initialize_memory_schema", new_callable=AsyncMock), \
+         patch("cortex.engine.consolidation_worker.ConsolidationWorker.serve", new_callable=AsyncMock):
+        async with create_connected_server_and_client_session(server._mcp_server) as client:
+            tools = await client.list_tools()
+            assert sorted(t.name for t in tools.tools) == [
+                "cortex_check_error_loop",
+                "cortex_force_consolidation",
+                "cortex_inspect_graph",
+                "cortex_query_memory",
+                "cortex_record_event",
+                "cortex_update_scratchpad",
+            ]
+            resources = await client.list_resources()
+            templates = await client.list_resource_templates()
+            assert CONSOLIDATION_TELEMETRY_URI in [str(r.uri) for r in resources.resources]
+            assert CONSOLIDATION_TELEMETRY_TEMPLATE in [t.uriTemplate for t in templates.resourceTemplates]
+
+            # Run one manual and one automatic consolidation call against fake stores.
+            from contextlib import asynccontextmanager
+
+            class _FakeBatch:
+                def __init__(self, eps):
+                    self.episodes = eps
+                    self.completed = False
+
+                async def complete(self):
+                    self.completed = True
+
+            remaining = [ep_manual, ep_auto]
+
+            @asynccontextmanager
+            async def fake_claim_batch(limit=25, session_id=None):
+                batch_eps = remaining[:limit]
+                batch = _FakeBatch(batch_eps)
+                yield batch
+                if batch.completed:
+                    del remaining[: len(batch_eps)]
+
+            with patch("cortex.storage.postgres_store.PostgresEpisodicStore.claim_batch", side_effect=fake_claim_batch), \
+                 patch("cortex.storage.postgres_store.PostgresEpisodicStore.is_connected", True), \
+                 patch(
+                     "cortex.storage.postgres_store.PostgresEpisodicStore.count_unconsolidated",
+                     new_callable=AsyncMock,
+                     return_value=0,
+                 ) as mock_pending, \
+                 patch("cortex.storage.neo4j_store.Neo4jGraphStore.applied_episode_ids", new_callable=AsyncMock, return_value=set()), \
+                 patch(
+                     "cortex.storage.neo4j_store.Neo4jGraphStore.apply_episode_reconciliations",
+                     new_callable=AsyncMock,
+                     return_value={"added": 0, "updated": 0, "invalidated": 0, "noop": 1},
+                 ):
+                # Manual call via MCP tool.
+                manual_res = await client.call_tool("cortex_force_consolidation", {"limit": 1, "session_id": "sess_tel"})
+                assert manual_res.isError is False
+
+                # Simulate automatic worker cycle calling daemon directly in same process.
+                daemon = next(
+                    cell.cell_contents
+                    for cell in server._tool_manager.get_tool("cortex_force_consolidation").fn.__closure__
+                    if hasattr(cell.cell_contents, "run_cycle")
+                )
+                assert await daemon.run_cycle(limit=1) == 1
+
+                raw_proc = await client.read_resource(AnyUrl(CONSOLIDATION_TELEMETRY_URI))
+                proc_text = raw_proc.contents[0].text
+                proc_data = json.loads(proc_text)
+                assert proc_data["scope"] == "process"
+                assert proc_data["pending_scope"] == "process"
+                assert proc_data["pending_episodes"] == 0
+                assert proc_data["settled"] is True
+                assert proc_data["telemetry_status"] == "complete"
+                assert proc_data["manual_calls"] == 1
+                assert proc_data["automatic_calls"] == 1
+                assert proc_data["calls"] == 2
+                assert proc_data["input_tokens"] == 160
+                assert proc_data["output_tokens"] == 35
+                assert proc_data["cache_read_input_tokens"] == 15
+                assert proc_data["cache_creation_input_tokens"] == 6
+                assert secret_payload not in proc_text
+                assert secret_api_key not in proc_text
+                assert "secret_pass" not in proc_text
+
+                raw_sess = await client.read_resource(AnyUrl(f"{CONSOLIDATION_TELEMETRY_URI}/sess_tel"))
+                sess_data = json.loads(raw_sess.contents[0].text)
+                assert sess_data["scope"] == "process"
+                assert sess_data["pending_scope"] == "session"
+                assert sess_data["session_id"] == "sess_tel"
+                assert sess_data["settled"] is True
+                assert mock_pending.await_args_list[0].kwargs == {"session_id": None}
+                assert mock_pending.await_args_list[1].kwargs == {"session_id": "sess_tel"}
+
+            # Query failure must fail closed without leaking exception details.
+            with patch("cortex.storage.postgres_store.PostgresEpisodicStore.is_connected", True), \
+                 patch(
+                     "cortex.storage.postgres_store.PostgresEpisodicStore.count_unconsolidated",
+                     new_callable=AsyncMock,
+                     side_effect=RuntimeError("db password secret_pass leaked"),
+                 ):
+                raw_err = await client.read_resource(AnyUrl(f"{CONSOLIDATION_TELEMETRY_URI}/sess_tel"))
+                err_text = raw_err.contents[0].text
+                err_data = json.loads(err_text)
+                assert err_data["pending_episodes"] is None
+                assert err_data["settled"] is None
+                assert err_data["telemetry_status"] == "incomplete"
+                assert "pending_episode_count_unavailable" in err_data["incomplete_reasons"]
+                assert "secret_pass" not in err_text

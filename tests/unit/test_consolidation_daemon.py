@@ -17,7 +17,11 @@ from cortex.core.models import (
     ReconciliationInstruction,
 )
 from cortex.engine.consolidation_daemon import ConsolidationDaemon, ConsolidationResult
-from cortex.engine.reflection import ReflectionValidationError
+from cortex.engine.reflection import (
+    ReflectionUsage,
+    ReflectionValidationError,
+    report_reflection_usage,
+)
 from cortex.storage.neo4j_store import DependencyCycleError
 
 
@@ -302,6 +306,203 @@ async def test_run_cycle_with_mismatched_provider_output_skips_writes():
 
 
 @pytest.mark.asyncio
+async def test_daemon_tracks_manual_and_automatic_reflection_usage_separately():
+    ep1 = _make_ep(
+        "00000000-0000-0000-0000-000000000051",
+        datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc),
+    )
+    ep2 = _make_ep(
+        "00000000-0000-0000-0000-000000000052",
+        datetime(2026, 12, 30, 12, 1, tzinfo=timezone.utc),
+    )
+    fake_pg = _FakePostgresStore([ep1, ep2])
+    mock_neo4j = AsyncMock()
+    mock_neo4j.applied_episode_ids.return_value = set()
+    mock_neo4j.apply_episode_reconciliations.return_value = {
+        "added": 0, "updated": 0, "invalidated": 0, "noop": 1,
+    }
+
+    class _UsageReportingProvider:
+        provider_name = "anthropic"
+        model = "fake-haiku"
+
+        def __init__(self):
+            self.call_idx = 0
+
+        async def reflect(self, episodes):
+            self.call_idx += 1
+            if self.call_idx == 1:
+                report_reflection_usage(
+                    ReflectionUsage(
+                        input_tokens=100,
+                        output_tokens=20,
+                        cache_read_input_tokens=10,
+                        cache_creation_input_tokens=5,
+                        usage_available=True,
+                        provider="anthropic",
+                        model="fake-haiku",
+                    )
+                )
+            else:
+                report_reflection_usage(
+                    ReflectionUsage(
+                        input_tokens=40,
+                        output_tokens=10,
+                        cache_read_input_tokens=8,
+                        cache_creation_input_tokens=2,
+                        usage_available=True,
+                        provider="anthropic",
+                        model="fake-haiku",
+                    )
+                )
+            return [EpisodeReconciliation(event_id=ep.event_id, instructions=[]) for ep in episodes]
+
+    daemon = ConsolidationDaemon(
+        postgres_store=fake_pg,
+        neo4j_store=mock_neo4j,
+        reflection_provider=_UsageReportingProvider(),
+    )
+
+    await daemon.consolidate_batch(limit=1)
+    await daemon.run_cycle(limit=1)
+    # Empty batch must not increment provider call counts.
+    await daemon.run_cycle(limit=5)
+
+    snap = daemon.telemetry.snapshot(pending_episodes=0, pending_scope="process")
+    assert snap["schema_version"] == 1
+    assert snap["scope"] == "process"
+    assert snap["provider"] == "anthropic"
+    assert snap["model"] == "fake-haiku"
+    assert snap["telemetry_status"] == "complete"
+    assert snap["telemetry_complete"] is True
+    assert snap["automatic_calls_tracked"] is True
+    assert snap["settled"] is True
+    assert snap["manual_calls"] == 1
+    assert snap["automatic_calls"] == 1
+    assert snap["calls"] == 2
+    assert snap["events_consolidated"] == 2
+    assert snap["manual_input_tokens"] == 100
+    assert snap["manual_output_tokens"] == 20
+    assert snap["manual_cache_read_input_tokens"] == 10
+    assert snap["manual_cache_creation_input_tokens"] == 5
+    assert snap["automatic_input_tokens"] == 40
+    assert snap["automatic_output_tokens"] == 10
+    assert snap["automatic_cache_read_input_tokens"] == 8
+    assert snap["automatic_cache_creation_input_tokens"] == 2
+    assert snap["input_tokens"] == 140
+    assert snap["output_tokens"] == 30
+    assert snap["cache_read_input_tokens"] == 18
+    assert snap["cache_creation_input_tokens"] == 7
+    assert snap["incomplete_reasons"] == []
+
+    # Pending episodes remaining -> incomplete / unsettled.
+    unsettled = daemon.telemetry.snapshot(pending_episodes=1, pending_scope="session")
+    assert unsettled["settled"] is False
+    assert unsettled["telemetry_status"] == "incomplete"
+    assert unsettled["telemetry_complete"] is False
+    assert "pending_episodes_unsettled" in unsettled["incomplete_reasons"]
+
+    # Missing pending count -> unconfirmed.
+    unknown_pending = daemon.telemetry.snapshot(pending_episodes=None, pending_scope="session")
+    assert unknown_pending["settled"] is None
+    assert unknown_pending["telemetry_status"] == "unconfirmed"
+    assert unknown_pending["telemetry_complete"] is False
+    assert "pending_episode_count_unavailable" in unknown_pending["incomplete_reasons"]
+
+
+@pytest.mark.asyncio
+async def test_daemon_marks_unavailable_usage_and_failures_incomplete():
+    ep = _make_ep(
+        "00000000-0000-0000-0000-000000000061",
+        datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc),
+    )
+
+    # Case 1: Provider succeeds without emitting usage -> usage_unavailable_calls=1, totals=None.
+    pg1 = _FakePostgresStore([ep])
+    neo4j1 = AsyncMock()
+    neo4j1.applied_episode_ids.return_value = set()
+    neo4j1.apply_episode_reconciliations.return_value = {
+        "added": 0, "updated": 0, "invalidated": 0, "noop": 0,
+    }
+
+    class _SilentProvider:
+        async def reflect(self, episodes):
+            return [EpisodeReconciliation(event_id=e.event_id, instructions=[]) for e in episodes]
+
+    d1 = ConsolidationDaemon(pg1, neo4j1, reflection_provider=_SilentProvider())
+    await d1.run_cycle(limit=5)
+    s1 = d1.telemetry.snapshot(pending_episodes=0, pending_scope="process")
+    assert s1["telemetry_status"] == "incomplete"
+    assert s1["usage_unavailable_calls"] == 1
+    assert s1["failed_calls"] == 0
+    assert s1["input_tokens"] is None
+    assert s1["output_tokens"] is None
+    assert "provider_usage_unavailable" in s1["incomplete_reasons"]
+
+    # Case 2: Provider emits valid usage then fails validation -> failed_calls=1, batch_failures=0.
+    pg2 = _FakePostgresStore([ep])
+    neo4j2 = AsyncMock()
+    neo4j2.applied_episode_ids.return_value = set()
+
+    class _BadAfterUsageProvider:
+        async def reflect(self, episodes):
+            report_reflection_usage(
+                ReflectionUsage(
+                    input_tokens=50,
+                    output_tokens=5,
+                    cache_read_input_tokens=0,
+                    cache_creation_input_tokens=0,
+                    usage_available=True,
+                    provider="anthropic",
+                    model="fake",
+                )
+            )
+            return []  # Missing episode -> ReflectionValidationError
+
+    d2 = ConsolidationDaemon(pg2, neo4j2, reflection_provider=_BadAfterUsageProvider())
+    with pytest.raises(ReflectionValidationError):
+        await d2.consolidate_batch(limit=5)
+    s2 = d2.telemetry.snapshot(pending_episodes=1, pending_scope="process")
+    assert s2["telemetry_status"] == "incomplete"
+    assert s2["failed_calls"] == 1
+    assert s2["batch_failures"] == 0
+    assert s2["usage_unavailable_calls"] == 0
+    assert s2["input_tokens"] is None
+    assert "consolidation_call_failed" in s2["incomplete_reasons"]
+
+    # Case 3: Neo4j apply fails after successful reflection -> batch_failures=1, incomplete.
+    pg3 = _FakePostgresStore([ep])
+    neo4j3 = AsyncMock()
+    neo4j3.applied_episode_ids.return_value = set()
+    neo4j3.apply_episode_reconciliations.side_effect = RuntimeError("neo4j down")
+
+    class _GoodProvider:
+        async def reflect(self, episodes):
+            report_reflection_usage(
+                ReflectionUsage(
+                    input_tokens=20,
+                    output_tokens=5,
+                    cache_read_input_tokens=0,
+                    cache_creation_input_tokens=0,
+                    usage_available=True,
+                    provider="anthropic",
+                    model="fake",
+                )
+            )
+            return [EpisodeReconciliation(event_id=e.event_id, instructions=[]) for e in episodes]
+
+    d3 = ConsolidationDaemon(pg3, neo4j3, reflection_provider=_GoodProvider())
+    with pytest.raises(RuntimeError, match="neo4j down"):
+        await d3.consolidate_batch(limit=5)
+    s3 = d3.telemetry.snapshot(pending_episodes=1, pending_scope="process")
+    assert s3["telemetry_status"] == "incomplete"
+    assert s3["failed_calls"] == 0
+    assert s3["batch_failures"] == 1
+    assert s3["input_tokens"] is None
+    assert "consolidation_call_failed" in s3["incomplete_reasons"]
+
+
+@pytest.mark.asyncio
 async def test_retry_after_postgres_completion_failure_skips_duplicate_writes():
     t12 = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
     ep1 = _make_ep("00000000-0000-0000-0000-000000000011", t12)
@@ -532,3 +733,200 @@ async def test_cancellation_rolls_back_without_completing():
     assert fake_pg.last_batch.complete_calls == 0
     assert fake_pg.rollbacks == 1
     assert fake_pg.consolidated_ids == set()
+
+
+@pytest.mark.asyncio
+async def test_daemon_tracks_manual_and_automatic_reflection_usage_separately():
+    ep1 = _make_ep(
+        "00000000-0000-0000-0000-000000000051",
+        datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc),
+    )
+    ep2 = _make_ep(
+        "00000000-0000-0000-0000-000000000052",
+        datetime(2026, 12, 30, 12, 1, tzinfo=timezone.utc),
+    )
+    fake_pg = _FakePostgresStore([ep1, ep2])
+    mock_neo4j = AsyncMock()
+    mock_neo4j.applied_episode_ids.return_value = set()
+    mock_neo4j.apply_episode_reconciliations.return_value = {
+        "added": 0, "updated": 0, "invalidated": 0, "noop": 1,
+    }
+
+    class _UsageReportingProvider:
+        provider_name = "anthropic"
+        model = "fake-haiku"
+
+        def __init__(self):
+            self.call_idx = 0
+
+        async def reflect(self, episodes):
+            self.call_idx += 1
+            if self.call_idx == 1:
+                report_reflection_usage(
+                    ReflectionUsage(
+                        input_tokens=100,
+                        output_tokens=20,
+                        cache_read_input_tokens=10,
+                        cache_creation_input_tokens=5,
+                        usage_available=True,
+                        provider="anthropic",
+                        model="fake-haiku",
+                    )
+                )
+            else:
+                report_reflection_usage(
+                    ReflectionUsage(
+                        input_tokens=40,
+                        output_tokens=10,
+                        cache_read_input_tokens=8,
+                        cache_creation_input_tokens=2,
+                        usage_available=True,
+                        provider="anthropic",
+                        model="fake-haiku",
+                    )
+                )
+            return [EpisodeReconciliation(event_id=ep.event_id, instructions=[]) for ep in episodes]
+
+    daemon = ConsolidationDaemon(
+        postgres_store=fake_pg,
+        neo4j_store=mock_neo4j,
+        reflection_provider=_UsageReportingProvider(),
+    )
+
+    await daemon.consolidate_batch(limit=1)
+    await daemon.run_cycle(limit=1)
+    # Empty batch must not increment provider call counts.
+    await daemon.run_cycle(limit=5)
+
+    snap = daemon.telemetry.snapshot(pending_episodes=0, pending_scope="process")
+    assert snap["schema_version"] == 1
+    assert snap["scope"] == "process"
+    assert snap["provider"] == "anthropic"
+    assert snap["model"] == "fake-haiku"
+    assert snap["telemetry_status"] == "complete"
+    assert snap["telemetry_complete"] is True
+    assert snap["automatic_calls_tracked"] is True
+    assert snap["settled"] is True
+    assert snap["manual_calls"] == 1
+    assert snap["automatic_calls"] == 1
+    assert snap["calls"] == 2
+    assert snap["events_consolidated"] == 2
+    assert snap["manual_input_tokens"] == 100
+    assert snap["manual_output_tokens"] == 20
+    assert snap["manual_cache_read_input_tokens"] == 10
+    assert snap["manual_cache_creation_input_tokens"] == 5
+    assert snap["automatic_input_tokens"] == 40
+    assert snap["automatic_output_tokens"] == 10
+    assert snap["automatic_cache_read_input_tokens"] == 8
+    assert snap["automatic_cache_creation_input_tokens"] == 2
+    assert snap["input_tokens"] == 140
+    assert snap["output_tokens"] == 30
+    assert snap["cache_read_input_tokens"] == 18
+    assert snap["cache_creation_input_tokens"] == 7
+    assert snap["incomplete_reasons"] == []
+
+    # Pending episodes remaining -> incomplete / unsettled.
+    unsettled = daemon.telemetry.snapshot(pending_episodes=1, pending_scope="session")
+    assert unsettled["settled"] is False
+    assert unsettled["telemetry_status"] == "incomplete"
+    assert unsettled["telemetry_complete"] is False
+    assert "pending_episodes_unsettled" in unsettled["incomplete_reasons"]
+
+    # Missing pending count -> unconfirmed.
+    unknown_pending = daemon.telemetry.snapshot(pending_episodes=None, pending_scope="session")
+    assert unknown_pending["settled"] is None
+    assert unknown_pending["telemetry_status"] == "unconfirmed"
+    assert unknown_pending["telemetry_complete"] is False
+    assert "pending_episode_count_unavailable" in unknown_pending["incomplete_reasons"]
+
+
+@pytest.mark.asyncio
+async def test_daemon_marks_unavailable_usage_and_failures_incomplete():
+    ep = _make_ep(
+        "00000000-0000-0000-0000-000000000061",
+        datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc),
+    )
+
+    # Case 1: Provider succeeds without emitting usage -> usage_unavailable_calls=1, totals=None.
+    pg1 = _FakePostgresStore([ep])
+    neo4j1 = AsyncMock()
+    neo4j1.applied_episode_ids.return_value = set()
+    neo4j1.apply_episode_reconciliations.return_value = {
+        "added": 0, "updated": 0, "invalidated": 0, "noop": 0,
+    }
+
+    class _SilentProvider:
+        async def reflect(self, episodes):
+            return [EpisodeReconciliation(event_id=e.event_id, instructions=[]) for e in episodes]
+
+    d1 = ConsolidationDaemon(pg1, neo4j1, reflection_provider=_SilentProvider())
+    await d1.run_cycle(limit=5)
+    s1 = d1.telemetry.snapshot(pending_episodes=0, pending_scope="process")
+    assert s1["telemetry_status"] == "incomplete"
+    assert s1["usage_unavailable_calls"] == 1
+    assert s1["failed_calls"] == 0
+    assert s1["input_tokens"] is None
+    assert s1["output_tokens"] is None
+    assert "provider_usage_unavailable" in s1["incomplete_reasons"]
+
+    # Case 2: Provider emits valid usage then fails validation -> failed_calls=1, batch_failures=0.
+    pg2 = _FakePostgresStore([ep])
+    neo4j2 = AsyncMock()
+    neo4j2.applied_episode_ids.return_value = set()
+
+    class _BadAfterUsageProvider:
+        async def reflect(self, episodes):
+            report_reflection_usage(
+                ReflectionUsage(
+                    input_tokens=50,
+                    output_tokens=5,
+                    cache_read_input_tokens=0,
+                    cache_creation_input_tokens=0,
+                    usage_available=True,
+                    provider="anthropic",
+                    model="fake",
+                )
+            )
+            return []  # Missing episode -> ReflectionValidationError
+
+    d2 = ConsolidationDaemon(pg2, neo4j2, reflection_provider=_BadAfterUsageProvider())
+    with pytest.raises(ReflectionValidationError):
+        await d2.consolidate_batch(limit=5)
+    s2 = d2.telemetry.snapshot(pending_episodes=1, pending_scope="process")
+    assert s2["telemetry_status"] == "incomplete"
+    assert s2["failed_calls"] == 1
+    assert s2["batch_failures"] == 0
+    assert s2["usage_unavailable_calls"] == 0
+    assert s2["input_tokens"] is None
+    assert "consolidation_call_failed" in s2["incomplete_reasons"]
+
+    # Case 3: Neo4j apply fails after successful reflection -> batch_failures=1, incomplete.
+    pg3 = _FakePostgresStore([ep])
+    neo4j3 = AsyncMock()
+    neo4j3.applied_episode_ids.return_value = set()
+    neo4j3.apply_episode_reconciliations.side_effect = RuntimeError("neo4j down")
+
+    class _GoodProvider:
+        async def reflect(self, episodes):
+            report_reflection_usage(
+                ReflectionUsage(
+                    input_tokens=20,
+                    output_tokens=5,
+                    cache_read_input_tokens=0,
+                    cache_creation_input_tokens=0,
+                    usage_available=True,
+                    provider="anthropic",
+                    model="fake",
+                )
+            )
+            return [EpisodeReconciliation(event_id=e.event_id, instructions=[]) for e in episodes]
+
+    d3 = ConsolidationDaemon(pg3, neo4j3, reflection_provider=_GoodProvider())
+    with pytest.raises(RuntimeError, match="neo4j down"):
+        await d3.consolidate_batch(limit=5)
+    s3 = d3.telemetry.snapshot(pending_episodes=1, pending_scope="process")
+    assert s3["telemetry_status"] == "incomplete"
+    assert s3["failed_calls"] == 0
+    assert s3["batch_failures"] == 1
+    assert s3["input_tokens"] is None
+    assert "consolidation_call_failed" in s3["incomplete_reasons"]

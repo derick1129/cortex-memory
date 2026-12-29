@@ -1281,3 +1281,320 @@ def test_cli_live_mode_fails_closed_without_docker(tmp_path: Path) -> None:
     assert proc.returncode == 2
     assert "unavailable" in proc.stderr.lower() or "not found" in proc.stderr.lower()
     assert not out_file.exists()
+
+
+@pytest.mark.asyncio
+async def test_resource_telemetry_avoids_double_counting_polls_settled_and_handles_additive_cache(
+    tmp_path: Path,
+) -> None:
+    harness = _load_harness()
+    scenario = _mini_exec_scenario(FIXTURE_DIR, include_exec_checkpoint=False)
+    scenario["turns"][0]["memory_actions"]["force_consolidation"] = True
+
+    class FakeAgent:
+        async def run_turn(self, request: Any) -> Any:
+            return harness.AgentTurnResponse(
+                success=True,
+                response_text="ok",
+                input_tokens=100 if request.arm == "baseline" else 60,
+                output_tokens=10,
+                cache_read_input_tokens=0,
+                cache_creation_input_tokens=0,
+                latency_ms=5.0,
+            )
+
+    # Simulate a server whose read-only resource reports 1 manual + 1 automatic call,
+    # while force_consolidation also returns legacy manual llm_usage that MUST NOT be double counted.
+    class ResourceBackedClient(harness.InMemoryFakeMemoryClient):
+        supports_consolidation_telemetry_resource = True
+        tracks_automatic_consolidation = True
+        consolidation_telemetry_confirmed = True
+
+        def __init__(self, namespace: str) -> None:
+            super().__init__(namespace)
+            self.poll_count = 0
+
+        async def force_consolidation(self, limit: int = 25, session_id: str | None = None) -> dict[str, Any]:
+            return {
+                "consolidated_count": 99,
+                "events_consolidated": 99,
+                "graph_mutations": {"added": 99, "updated": 0, "invalidated": 0, "noop": 0},
+                "llm_usage": {"input_tokens": 999, "output_tokens": 999, "cost_usd": 99.0},
+            }
+
+        async def read_consolidation_telemetry(self, session_id: str | None = None) -> dict[str, Any]:
+            self.poll_count += 1
+            pending = 1 if self.poll_count == 1 else 0
+            settled = pending == 0
+            return {
+                "schema_version": 1,
+                "scope": "process",
+                "provider": "anthropic",
+                "model": "fake-consol-model",
+                "provider_enabled": True,
+                "telemetry_status": "complete" if settled else "incomplete",
+                "telemetry_complete": settled,
+                "usage_complete": True,
+                "automatic_calls_tracked": True,
+                "manual_calls": 1,
+                "automatic_calls": 1,
+                "calls": 2,
+                "failed_calls": 0,
+                "batch_failures": 0,
+                "usage_unavailable_calls": 0,
+                "in_flight_calls": 0,
+                "pending_scope": "session",
+                "pending_episodes": pending,
+                "settled": settled,
+                "events_consolidated": 2,
+                "graph_mutations": {"added": 1, "updated": 0, "invalidated": 0, "noop": 1},
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "cache_read_input_tokens": 6,
+                "cache_creation_input_tokens": 4,
+                "manual_input_tokens": 6,
+                "manual_output_tokens": 3,
+                "manual_cache_read_input_tokens": 4,
+                "manual_cache_creation_input_tokens": 2,
+                "automatic_input_tokens": 4,
+                "automatic_output_tokens": 2,
+                "automatic_cache_read_input_tokens": 2,
+                "automatic_cache_creation_input_tokens": 2,
+                "incomplete_reasons": [] if settled else ["pending_episodes_unsettled"],
+                "session_id": session_id,
+            }
+
+    seen_clients: list[ResourceBackedClient] = []
+
+    def _factory(ns: str) -> ResourceBackedClient:
+        c = ResourceBackedClient(ns)
+        seen_clients.append(c)
+        return c
+
+    rep = await harness.run_benchmark(
+        scenario=scenario,
+        fixture_dir=FIXTURE_DIR,
+        model="fake-model",
+        repetitions=1,
+        agent=FakeAgent(),
+        memory_client_factory=_factory,
+        workspace_root=tmp_path / "ok",
+        cache_accounting_mode="additive",
+        consolidation_model="fake-consol-model",
+        consolidation_provider="anthropic",
+        consolidation_settle_timeout_seconds=2.0,
+        consolidation_settle_poll_interval_seconds=0.01,
+    )
+    assert len(seen_clients) == 1
+    assert seen_clients[0].poll_count == 2
+    assert rep["summary"]["comparable_pairs"] == 1
+    assert rep["summary"]["consolidation_cost_complete"] is True
+    assert rep["summary"]["consolidation_telemetry_status"] == "complete"
+
+    cortex_run = [r for r in rep["runs"] if r["arm"] == "cortex"][0]
+    consol = cortex_run["consolidation"]
+    assert consol["calls"] == 2
+    assert consol["manual_calls"] == 1
+    assert consol["automatic_calls"] == 1
+    assert consol["events_consolidated"] == 2
+    assert consol["graph_mutations"]["added"] == 1
+    assert consol["input_tokens"] == 10
+    assert consol["cache_read_input_tokens"] == 6
+    assert consol["cache_creation_input_tokens"] == 4
+
+    # In additive mode: effective consolidation input = 10 + 6 + 4 = 20; hot path = 60 -> total = 80 vs 100 baseline.
+    cmp0 = rep["pair_comparisons"][0]
+    assert cmp0["cortex_hot_path_input_tokens"] == 60
+    assert cmp0["cortex_consolidation_input_tokens"] == 20
+    assert cmp0["cortex_total_input_tokens"] == 80
+    assert cmp0["hot_path_input_token_reduction_pct"] == pytest.approx(40.0)
+    assert cmp0["input_token_reduction_pct"] == pytest.approx(20.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case_name,override,expected_reason",
+    [
+        (
+            "pending_unsettled",
+            {"pending_episodes": 2, "settled": False, "telemetry_status": "incomplete", "incomplete_reasons": ["pending_episodes_unsettled"]},
+            "pending_episodes_unsettled",
+        ),
+        (
+            "usage_unavailable",
+            {
+                "usage_unavailable_calls": 1,
+                "usage_complete": False,
+                "telemetry_status": "incomplete",
+                "input_tokens": None,
+                "output_tokens": None,
+                "incomplete_reasons": ["provider_usage_unavailable"],
+            },
+            "provider_usage_unavailable",
+        ),
+        (
+            "call_failed",
+            {
+                "failed_calls": 1,
+                "usage_complete": False,
+                "telemetry_status": "incomplete",
+                "input_tokens": None,
+                "output_tokens": None,
+                "incomplete_reasons": ["consolidation_call_failed"],
+            },
+            "consolidation_call_failed",
+        ),
+        (
+            "missing_pending_count",
+            {
+                "pending_episodes": None,
+                "settled": None,
+                "telemetry_status": "unconfirmed",
+                "incomplete_reasons": ["pending_episode_count_unavailable"],
+            },
+            "pending_episode_count_unavailable",
+        ),
+    ],
+)
+async def test_resource_telemetry_preserves_incomplete_for_unsettled_failures_and_unavailable_usage(
+    tmp_path: Path,
+    case_name: str,
+    override: dict[str, Any],
+    expected_reason: str,
+) -> None:
+    harness = _load_harness()
+    scenario = _mini_exec_scenario(FIXTURE_DIR, include_exec_checkpoint=False)
+
+    class FakeAgent:
+        async def run_turn(self, request: Any) -> Any:
+            return harness.AgentTurnResponse(
+                success=True,
+                response_text="ok",
+                input_tokens=100 if request.arm == "baseline" else 60,
+                output_tokens=10,
+                latency_ms=5.0,
+            )
+
+    class IncompleteResourceClient(harness.InMemoryFakeMemoryClient):
+        supports_consolidation_telemetry_resource = True
+        tracks_automatic_consolidation = True
+        consolidation_telemetry_confirmed = True
+
+        async def read_consolidation_telemetry(self, session_id: str | None = None) -> dict[str, Any]:
+            base: dict[str, Any] = {
+                "schema_version": 1,
+                "scope": "process",
+                "provider": "anthropic",
+                "model": "fake-consol-model",
+                "provider_enabled": True,
+                "telemetry_status": "complete",
+                "telemetry_complete": True,
+                "usage_complete": True,
+                "automatic_calls_tracked": True,
+                "manual_calls": 0,
+                "automatic_calls": 1,
+                "calls": 1,
+                "failed_calls": 0,
+                "batch_failures": 0,
+                "usage_unavailable_calls": 0,
+                "in_flight_calls": 0,
+                "pending_scope": "session",
+                "pending_episodes": 0,
+                "settled": True,
+                "events_consolidated": 1,
+                "graph_mutations": {"added": 0, "updated": 0, "invalidated": 0, "noop": 1},
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "cache_read_input_tokens": 0,
+                "cache_creation_input_tokens": 0,
+                "incomplete_reasons": [],
+            }
+            base.update(override)
+            return base
+
+    rep = await harness.run_benchmark(
+        scenario=scenario,
+        fixture_dir=FIXTURE_DIR,
+        model="fake-model",
+        repetitions=1,
+        agent=FakeAgent(),
+        memory_client_factory=lambda ns: IncompleteResourceClient(ns),
+        workspace_root=tmp_path / case_name,
+        consolidation_settle_timeout_seconds=0.05,
+        consolidation_settle_poll_interval_seconds=0.01,
+    )
+    assert rep["summary"]["comparable_pairs"] == 0
+    assert rep["summary"]["consolidation_cost_complete"] is False
+    assert rep["summary"]["input_token_reduction_pct"] is None
+    assert expected_reason in rep["pair_comparisons"][0]["exclusion_reasons"]
+    cortex_run = [r for r in rep["runs"] if r["arm"] == "cortex"][0]
+    assert cortex_run["consolidation"]["telemetry_status"] == "incomplete"
+    assert cortex_run["consolidation"]["input_tokens"] is None
+    assert cortex_run["consolidation"]["cost_usd"] is None
+
+
+@pytest.mark.asyncio
+async def test_stdio_mcp_client_reads_real_cortex_telemetry_resource_and_handles_legacy_server() -> None:
+    harness = _load_harness()
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from cortex.config import CortexConfig
+    from cortex.engine.reflection import AnthropicReflectionProvider
+    from cortex.mcp.server import create_cortex_mcp_server
+
+    # 1. Real CortexMemory server with fake Anthropic provider.
+    class _FakeMessages:
+        async def create(self, **kwargs):
+            return SimpleNamespace(content=[], usage=None)
+
+    provider = AnthropicReflectionProvider(
+        model="fake-haiku",
+        api_key="sk-secret-do-not-expose",
+        client=SimpleNamespace(messages=_FakeMessages()),
+    )
+    cfg = CortexConfig(
+        llm_provider="anthropic",
+        llm_model="fake-haiku",
+        llm_api_key="sk-secret-do-not-expose",
+    )
+    server = create_cortex_mcp_server(config=cfg, reflection_provider=provider)
+
+    with patch("cortex.storage.postgres_store.PostgresEpisodicStore.connect", new_callable=AsyncMock), \
+         patch("cortex.storage.neo4j_store.Neo4jGraphStore.connect", new_callable=AsyncMock), \
+         patch("cortex.storage.postgres_store.PostgresEpisodicStore.disconnect", new_callable=AsyncMock), \
+         patch("cortex.storage.neo4j_store.Neo4jGraphStore.disconnect", new_callable=AsyncMock), \
+         patch("cortex.mcp.server._initialize_memory_schema", new_callable=AsyncMock), \
+         patch("cortex.engine.consolidation_worker.ConsolidationWorker.serve", new_callable=AsyncMock):
+        async with create_connected_server_and_client_session(server._mcp_server) as session:
+            client = harness.StdioMcpMemoryClient("unused", [])
+            client._session = session
+            listed_res = await session.list_resources()
+            listed_tpl = await session.list_resource_templates()
+            client._resource_uris = {str(r.uri) for r in listed_res.resources}
+            client._resource_templates = {str(t.uriTemplate) for t in listed_tpl.resourceTemplates}
+            client.supports_consolidation_telemetry_resource = True
+
+            with patch("cortex.storage.postgres_store.PostgresEpisodicStore.is_connected", True), \
+                 patch(
+                     "cortex.storage.postgres_store.PostgresEpisodicStore.count_unconsolidated",
+                     new_callable=AsyncMock,
+                     return_value=0,
+                 ):
+                snap = await client.read_consolidation_telemetry(session_id="sess_live_fake")
+                assert snap is not None
+                assert snap["schema_version"] == 1
+                assert snap["scope"] == "process"
+                assert snap["pending_scope"] == "session"
+                assert snap["session_id"] == "sess_live_fake"
+                assert snap["pending_episodes"] == 0
+                assert snap["settled"] is True
+                assert snap["telemetry_status"] == "complete"
+                assert "sk-secret-do-not-expose" not in json.dumps(snap)
+
+    # 2. Legacy server without telemetry resources returns None.
+    legacy = harness.StdioMcpMemoryClient("unused", [])
+    legacy._session = SimpleNamespace()
+    legacy._resource_uris = set()
+    legacy._resource_templates = set()
+    assert await legacy.read_consolidation_telemetry(session_id="sess_old") is None

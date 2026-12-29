@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
+from dataclasses import dataclass
 import json
-from typing import Any, Optional, Protocol, Sequence
+from typing import Any, Iterator, Optional, Protocol, Sequence
 from uuid import UUID
 
 from pydantic import ValidationError
@@ -67,6 +70,109 @@ Rules:
 
 class ReflectionValidationError(ValueError):
     """Raised when reflection output fails schema or batch-completeness validation."""
+
+
+@dataclass(frozen=True)
+class ReflectionUsage:
+    """Payload-free provider token usage for a single reflection API call."""
+
+    input_tokens: Optional[int] = None
+    output_tokens: Optional[int] = None
+    cache_read_input_tokens: Optional[int] = None
+    cache_creation_input_tokens: Optional[int] = None
+    usage_available: bool = False
+    provider: Optional[str] = None
+    model: Optional[str] = None
+    reason: Optional[str] = None
+
+
+_usage_collector_var: contextvars.ContextVar[Optional[list[ReflectionUsage]]] = (
+    contextvars.ContextVar("cortex_reflection_usage_collector", default=None)
+)
+
+
+@contextlib.contextmanager
+def capture_reflection_usage() -> Iterator[list[ReflectionUsage]]:
+    """Collect payload-free ReflectionUsage entries emitted inside the current context."""
+    collector: list[ReflectionUsage] = []
+    token = _usage_collector_var.set(collector)
+    try:
+        yield collector
+    finally:
+        _usage_collector_var.reset(token)
+
+
+def report_reflection_usage(usage: ReflectionUsage) -> None:
+    """Emit a provider usage observation to the active collector, if any."""
+    collector = _usage_collector_var.get()
+    if collector is not None:
+        collector.append(usage)
+
+
+def _is_non_negative_int(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and value >= 0
+
+
+def extract_anthropic_usage(
+    response: Any,
+    *,
+    model: Optional[str] = None,
+) -> ReflectionUsage:
+    """Extract Anthropic input/output/cache usage counts explicitly without payloads."""
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return ReflectionUsage(
+            usage_available=False,
+            provider="anthropic",
+            model=model,
+            reason="provider_usage_unavailable",
+        )
+
+    input_tokens = getattr(usage, "input_tokens", None)
+    output_tokens = getattr(usage, "output_tokens", None)
+    if not _is_non_negative_int(input_tokens) or not _is_non_negative_int(output_tokens):
+        return ReflectionUsage(
+            usage_available=False,
+            provider="anthropic",
+            model=model,
+            reason="invalid_usage_counts",
+        )
+
+    cache_read_raw = getattr(usage, "cache_read_input_tokens", None)
+    cache_creation_raw = getattr(usage, "cache_creation_input_tokens", None)
+    if cache_read_raw is None:
+        cache_read = 0
+    elif _is_non_negative_int(cache_read_raw):
+        cache_read = int(cache_read_raw)
+    else:
+        return ReflectionUsage(
+            usage_available=False,
+            provider="anthropic",
+            model=model,
+            reason="invalid_usage_counts",
+        )
+
+    if cache_creation_raw is None:
+        cache_creation = 0
+    elif _is_non_negative_int(cache_creation_raw):
+        cache_creation = int(cache_creation_raw)
+    else:
+        return ReflectionUsage(
+            usage_available=False,
+            provider="anthropic",
+            model=model,
+            reason="invalid_usage_counts",
+        )
+
+    return ReflectionUsage(
+        input_tokens=int(input_tokens),
+        output_tokens=int(output_tokens),
+        cache_read_input_tokens=cache_read,
+        cache_creation_input_tokens=cache_creation,
+        usage_available=True,
+        provider="anthropic",
+        model=model,
+    )
 
 
 class ReflectionProvider(Protocol):
@@ -202,6 +308,8 @@ def _serialize_episodes(episodes: Sequence[EpisodicEvent]) -> str:
 class AnthropicReflectionProvider:
     """Reflection provider backed by the Anthropic AsyncMessages API."""
 
+    provider_name = "anthropic"
+
     def __init__(
         self,
         model: str,
@@ -237,6 +345,8 @@ class AnthropicReflectionProvider:
             ),
             timeout=self.timeout_seconds,
         )
+        # Record provider usage immediately so tokens are accounted for even if parsing fails.
+        report_reflection_usage(extract_anthropic_usage(response, model=self.model))
         text_parts = [
             block.text
             for block in getattr(response, "content", [])

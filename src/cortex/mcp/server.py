@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import json
 from typing import Any, AsyncIterator, Dict, List, Optional
 import asyncpg
 from mcp.server.fastmcp import FastMCP
@@ -17,6 +18,9 @@ from cortex.engine.retrieval import DEFAULT_MAX_TOKENS, MemoryRetriever
 from cortex.engine.working_memory import WorkingMemoryManager
 from cortex.storage.neo4j_store import Neo4jGraphStore, postgres_advisory_lock
 from cortex.storage.postgres_store import PostgresEpisodicStore
+
+CONSOLIDATION_TELEMETRY_URI = "cortex://telemetry/consolidation"
+CONSOLIDATION_TELEMETRY_TEMPLATE = "cortex://telemetry/consolidation/{session_id}"
 
 
 def _parse_temporal_point(temporal_point: Optional[str]) -> Optional[datetime]:
@@ -237,6 +241,49 @@ def create_cortex_mcp_server(
             "events_consolidated": result.events_consolidated,
             "graph_mutations": result.graph_mutations,
         }
+
+    async def _build_consolidation_telemetry(session_id: Optional[str] = None) -> str:
+        clean_session_id: Optional[str] = None
+        if session_id is not None:
+            clean_session_id = session_id.strip()
+            if not clean_session_id:
+                raise ValueError("session_id must be a non-empty string.")
+        pending_episodes: Optional[int] = None
+        pending_query_failed = False
+        pending_scope = "session" if clean_session_id is not None else "process"
+        if pg_store.is_connected:
+            try:
+                pending_episodes = await pg_store.count_unconsolidated(session_id=clean_session_id)
+            except Exception:
+                pending_episodes = None
+                pending_query_failed = True
+        snapshot = daemon.telemetry.snapshot(
+            pending_episodes=pending_episodes,
+            pending_scope=pending_scope,
+            pending_query_failed=pending_query_failed,
+            session_id=clean_session_id,
+        )
+        return json.dumps(snapshot, sort_keys=True)
+
+    @mcp.resource(
+        CONSOLIDATION_TELEMETRY_URI,
+        name="consolidation_telemetry",
+        description="Read-only process-scoped consolidation provider usage and pending status (no payloads or secrets).",
+        mime_type="application/json",
+    )
+    async def cortex_consolidation_telemetry() -> str:
+        """Read-only process-scoped consolidation telemetry resource."""
+        return await _build_consolidation_telemetry(session_id=None)
+
+    @mcp.resource(
+        CONSOLIDATION_TELEMETRY_TEMPLATE,
+        name="session_consolidation_telemetry",
+        description="Read-only process-scoped consolidation provider usage with session-scoped pending count (no payloads or secrets).",
+        mime_type="application/json",
+    )
+    async def cortex_session_consolidation_telemetry(session_id: str) -> str:
+        """Read-only process-scoped consolidation telemetry with session-scoped pending count."""
+        return await _build_consolidation_telemetry(session_id=session_id)
 
     return mcp
 

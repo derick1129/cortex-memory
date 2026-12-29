@@ -25,6 +25,8 @@ from cortex.engine.reflection import (
     DEFAULT_REFLECTION_TIMEOUT_SECONDS,
     ReflectionValidationError,
     build_reflection_provider,
+    capture_reflection_usage,
+    extract_anthropic_usage,
     parse_reflection_response,
 )
 
@@ -431,3 +433,144 @@ def test_config_provider_opt_in_and_explicit_model():
     assert "sk-ant-test-secret" not in repr(cfg_enabled)
     provider = build_reflection_provider(cfg_enabled)
     assert isinstance(provider, AnthropicReflectionProvider)
+
+
+@pytest.mark.asyncio
+async def test_anthropic_reflection_reports_explicit_input_output_and_cache_usage():
+    ep = _make_episode(event_id=UUID("00000000-0000-0000-0000-000000000010"))
+    raw = json.dumps(
+        [
+            {
+                "event_id": str(ep.event_id),
+                "instructions": [{"action": "NOOP", "target_type": "NODE", "reasoning": "ok"}],
+            }
+        ]
+    )
+
+    async def handler(**kwargs):
+        return SimpleNamespace(
+            content=[SimpleNamespace(type="text", text=raw)],
+            usage=SimpleNamespace(
+                input_tokens=120,
+                output_tokens=45,
+                cache_read_input_tokens=30,
+                cache_creation_input_tokens=15,
+            ),
+        )
+
+    provider = AnthropicReflectionProvider(
+        model="claude-test-model",
+        api_key="sk-ant-secret",
+        client=_FakeAnthropicClient(handler),
+    )
+
+    with capture_reflection_usage() as captured:
+        await provider.reflect([ep])
+
+    assert len(captured) == 1
+    obs = captured[0]
+    assert obs.usage_available is True
+    assert obs.provider == "anthropic"
+    assert obs.model == "claude-test-model"
+    assert obs.input_tokens == 120
+    assert obs.output_tokens == 45
+    assert obs.cache_read_input_tokens == 30
+    assert obs.cache_creation_input_tokens == 15
+    assert "sk-ant-secret" not in repr(obs)
+
+
+@pytest.mark.asyncio
+async def test_anthropic_reflection_records_usage_even_when_response_parsing_fails():
+    ep = _make_episode(event_id=UUID("00000000-0000-0000-0000-000000000011"))
+
+    async def handler(**kwargs):
+        return SimpleNamespace(
+            content=[SimpleNamespace(type="text", text="not-json")],
+            usage=SimpleNamespace(
+                input_tokens=80,
+                output_tokens=12,
+                cache_read_input_tokens=None,
+                cache_creation_input_tokens=None,
+            ),
+        )
+
+    provider = AnthropicReflectionProvider(
+        model="claude-test-model",
+        api_key="sk-ant-secret",
+        client=_FakeAnthropicClient(handler),
+    )
+
+    with capture_reflection_usage() as captured:
+        with pytest.raises(ReflectionValidationError):
+            await provider.reflect([ep])
+
+    assert len(captured) == 1
+    obs = captured[0]
+    assert obs.usage_available is True
+    assert obs.input_tokens == 80
+    assert obs.output_tokens == 12
+    assert obs.cache_read_input_tokens == 0
+    assert obs.cache_creation_input_tokens == 0
+
+
+def test_extract_anthropic_usage_marks_missing_or_invalid_usage_unavailable():
+    missing = extract_anthropic_usage(SimpleNamespace(content=[]), model="m")
+    assert missing.usage_available is False
+    assert missing.reason == "provider_usage_unavailable"
+
+    for bad_usage in (
+        SimpleNamespace(input_tokens=None, output_tokens=5),
+        SimpleNamespace(input_tokens=10, output_tokens=-1),
+        SimpleNamespace(input_tokens=True, output_tokens=5),
+        SimpleNamespace(input_tokens=10, output_tokens=5, cache_read_input_tokens=-3),
+        SimpleNamespace(input_tokens=10, output_tokens=5, cache_creation_input_tokens=False),
+    ):
+        obs = extract_anthropic_usage(SimpleNamespace(usage=bad_usage), model="m")
+        assert obs.usage_available is False
+        assert obs.reason == "invalid_usage_counts"
+
+
+@pytest.mark.asyncio
+async def test_capture_reflection_usage_isolates_concurrent_tasks():
+    ep1 = _make_episode(event_id=UUID("00000000-0000-0000-0000-000000000021"))
+    ep2 = _make_episode(event_id=UUID("00000000-0000-0000-0000-000000000022"))
+    ready = asyncio.Event()
+
+    def _mk_provider(tokens_in: int, wait_first: bool):
+        async def handler(**kwargs):
+            if wait_first:
+                ready.set()
+                await asyncio.sleep(0.02)
+            else:
+                await ready.wait()
+            ep_id = str(ep1.event_id) if wait_first else str(ep2.event_id)
+            raw = json.dumps(
+                [{"event_id": ep_id, "instructions": [{"action": "NOOP", "target_type": "NODE", "reasoning": "ok"}]}]
+            )
+            return SimpleNamespace(
+                content=[SimpleNamespace(type="text", text=raw)],
+                usage=SimpleNamespace(
+                    input_tokens=tokens_in,
+                    output_tokens=1,
+                    cache_read_input_tokens=0,
+                    cache_creation_input_tokens=0,
+                ),
+            )
+
+        return AnthropicReflectionProvider(
+            model="claude-test",
+            api_key="k",
+            client=_FakeAnthropicClient(handler),
+        )
+
+    async def run_one(provider, ep):
+        with capture_reflection_usage() as captured:
+            await provider.reflect([ep])
+        return captured
+
+    c1, c2 = await asyncio.gather(
+        run_one(_mk_provider(11, True), ep1),
+        run_one(_mk_provider(22, False), ep2),
+    )
+    assert [u.input_tokens for u in c1] == [11]
+    assert [u.input_tokens for u in c2] == [22]
