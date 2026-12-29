@@ -49,20 +49,36 @@ async def test_initialize_schema():
     store = Neo4jGraphStore(uri="bolt://localhost:7687", user="neo4j", password="password", embedding_dim=1536)
     mock_driver = MagicMock()
     mock_session = AsyncMock()
+    show_result = AsyncMock()
+    show_result.data.return_value = []
+    ddl_result = AsyncMock()
+    ddl_result.consume = AsyncMock()
+
+    async def fake_run(query, **_kwargs):
+        if "SHOW INDEXES" in query:
+            return show_result
+        return ddl_result
+
+    mock_session.run.side_effect = fake_run
     mock_driver.session.return_value.__aenter__.return_value = mock_session
     store._driver = mock_driver
 
-    await store.initialize_schema()
+    report = await store.initialize_schema()
 
-    # Should execute constraints and vector indexes
-    assert mock_session.run.call_count == 6
+    assert report == {
+        "created": ["entity_embeddings", "decision_embeddings"],
+        "rebuilt": [],
+        "unchanged": [],
+    }
     queries = [call.args[0] for call in mock_session.run.call_args_list]
     assert any("unique_code_entity" in q for q in queries)
     assert any("unique_decision" in q for q in queries)
+    assert any("SHOW INDEXES" in q for q in queries)
     assert any("unique_episode_receipt" in q for q in queries)
     assert any("unique_dependency_lock" in q for q in queries)
     assert any("entity_embeddings" in q and "1536" in q for q in queries)
     assert any("decision_embeddings" in q and "1536" in q for q in queries)
+    assert sum("db.awaitIndex" in q for q in queries) == 2
 
 
 @pytest.mark.asyncio
@@ -177,14 +193,16 @@ async def test_invalidate_relationship():
 
 @pytest.mark.asyncio
 async def test_vector_search():
-    store = Neo4jGraphStore(uri="bolt://localhost:7687", user="neo4j", password="password")
+    store = Neo4jGraphStore(uri="bolt://localhost:7687", user="neo4j", password="password", embedding_dim=1536)
     mock_driver = MagicMock()
     mock_session = AsyncMock()
-    mock_result = AsyncMock()
-    mock_result.data.return_value = [
+    entity_result = AsyncMock()
+    entity_result.data.return_value = [
         {"id": "src/auth/jwt.py", "name": "jwt.py", "labels": ["CodeEntity"], "score": 0.92}
     ]
-    mock_session.run.return_value = mock_result
+    decision_result = AsyncMock()
+    decision_result.data.return_value = []
+    mock_session.run.side_effect = [entity_result, decision_result]
     mock_driver.session.return_value.__aenter__.return_value = mock_session
     store._driver = mock_driver
 
@@ -193,12 +211,14 @@ async def test_vector_search():
 
     assert len(results) == 1
     assert results[0]["id"] == "src/auth/jwt.py"
-    call_args = mock_session.run.call_args
-    cypher = call_args.args[0]
-    kwargs = call_args.kwargs
-    assert "CALL db.index.vector.queryNodes('entity_embeddings', $top_k, $embedding)" in cypher
-    assert kwargs["top_k"] == 5
-    assert kwargs["embedding"] == query_embedding
+    assert mock_session.run.call_count == 2
+    calls = mock_session.run.call_args_list
+    assert calls[0].kwargs["index_name"] == "entity_embeddings"
+    assert calls[1].kwargs["index_name"] == "decision_embeddings"
+    for call in calls:
+        assert "CALL db.index.vector.queryNodes($index_name, $top_k, $embedding)" in call.args[0]
+        assert call.kwargs["top_k"] == 5
+        assert call.kwargs["embedding"] == query_embedding
 
 
 @pytest.mark.asyncio

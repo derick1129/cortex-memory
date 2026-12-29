@@ -1,7 +1,13 @@
 """Neo4j Knowledge Graph and Native Vector Store implementation for Cortex Memory."""
 
 import asyncio
+import contextlib
+import hashlib
+import inspect
+import json
+import numbers
 from collections import deque
+from collections.abc import AsyncIterator, Mapping
 from datetime import datetime, timezone
 import math
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -9,6 +15,7 @@ from uuid import UUID
 
 from neo4j import AsyncDriver, AsyncGraphDatabase, unit_of_work
 
+from cortex.config import DEFAULT_EMBEDDING_DIMENSION
 from cortex.core.models import (
     ALLOWED_NODE_LABELS,
     ALLOWED_RELATIONSHIP_TYPES,
@@ -21,6 +28,245 @@ from cortex.core.models import (
     ReconciliationInstruction,
     derive_decision_id,
 )
+from cortex.engine.embeddings import Embedder, EmbeddingDimensionError
+
+ENTITY_VECTOR_INDEX = "entity_embeddings"
+DECISION_VECTOR_INDEX = "decision_embeddings"
+CORTEX_VECTOR_INDEXES: tuple[tuple[str, str], ...] = (
+    (ENTITY_VECTOR_INDEX, "CodeEntity"),
+    (DECISION_VECTOR_INDEX, "ArchitecturalDecision"),
+)
+VECTOR_INDEX_PROPERTY = "embedding"
+VECTOR_MODEL_PROPERTY = "embedding_model"
+VECTOR_SIMILARITY_FUNCTION = "cosine"
+DEFAULT_VECTOR_TOP_K = 15
+DEFAULT_VECTOR_INDEX_TIMEOUT_SECONDS = 60.0
+DEFAULT_BACKFILL_BATCH_SIZE = 100
+DEFAULT_VECTOR_MIGRATION_LOCK_KEY = "cortex:neo4j:vector_index_migration"
+EMBEDDING_TEXT_FIELDS: tuple[str, ...] = (
+    "name",
+    "title",
+    "description",
+    "content",
+    "summary",
+    "rationale",
+    "decision",
+    "status",
+    "path",
+    "type",
+    "language",
+    "signature",
+)
+
+
+def _validate_positive_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}.")
+    return value
+
+
+def _validate_positive_timeout(timeout_seconds: Any) -> float:
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, (int, float))
+        or not math.isfinite(timeout_seconds)
+        or timeout_seconds <= 0
+    ):
+        raise ValueError(f"timeout_seconds must be a positive finite number, got {timeout_seconds!r}.")
+    return float(timeout_seconds)
+
+
+def _validate_embedding_vector(vector: Any, expected_dim: int, label: str = "embedding") -> List[float]:
+    if isinstance(vector, (str, bytes, dict)):
+        raise ValueError(f"{label} must be a sequence of finite real numbers, got {type(vector).__name__}.")
+    try:
+        items = list(vector)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a sequence of finite real numbers.") from exc
+
+    normalized: List[float] = []
+    for pos, component in enumerate(items):
+        if isinstance(component, bool) or not isinstance(component, numbers.Real):
+            raise ValueError(
+                f"{label}[{pos}] must be a finite real number, got {type(component).__name__}."
+            )
+        value = float(component)
+        if not math.isfinite(value):
+            raise ValueError(f"{label}[{pos}] must be finite, got {component!r}.")
+        normalized.append(value)
+
+    if len(normalized) != expected_dim:
+        raise EmbeddingDimensionError(
+            f"{label} dimension mismatch: expected {expected_dim}, got {len(normalized)}."
+        )
+    return normalized
+
+
+def build_node_embedding_text(
+    labels: Sequence[str],
+    properties: Mapping[str, Any],
+    *,
+    node_id: Optional[str] = None,
+) -> str:
+    """Build deterministic recall text from node name and stable text fields."""
+    parts: List[str] = []
+    for field in EMBEDDING_TEXT_FIELDS:
+        raw = properties.get(field)
+        if raw is None:
+            continue
+        if isinstance(raw, str):
+            text = raw.strip()
+            if not text:
+                continue
+        elif isinstance(raw, (bool, int, float)):
+            text = str(raw)
+        else:
+            text = json.dumps(raw, sort_keys=True, ensure_ascii=False)
+        parts.append(f"{field}: {text}")
+
+    if not parts:
+        fallback_id = node_id if node_id is not None else properties.get("id")
+        if fallback_id is not None and str(fallback_id).strip():
+            parts.append(f"id: {str(fallback_id).strip()}")
+        elif labels:
+            parts.append(f"label: {str(labels[0]).strip()}")
+        else:
+            parts.append("node")
+
+    return "\n".join(parts)
+
+
+def derive_advisory_lock_id(name: str = DEFAULT_VECTOR_MIGRATION_LOCK_KEY) -> int:
+    """Derive a deterministic signed 64-bit PostgreSQL advisory lock key."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Advisory lock name must be a non-empty string.")
+    digest = hashlib.sha256(name.strip().encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], byteorder="big", signed=True)
+
+
+def _resolve_advisory_lock_id(lock_key: str | int) -> int:
+    if isinstance(lock_key, bool):
+        raise ValueError("Advisory lock key must be a non-empty str or signed 64-bit int, not bool.")
+    if isinstance(lock_key, int):
+        if not (-(2**63) <= lock_key < 2**63):
+            raise ValueError(f"Advisory lock integer key out of signed 64-bit range: {lock_key}.")
+        return lock_key
+    return derive_advisory_lock_id(lock_key)
+
+
+@contextlib.asynccontextmanager
+async def postgres_advisory_lock(
+    conn_or_pool: Any,
+    lock_key: str | int = DEFAULT_VECTOR_MIGRATION_LOCK_KEY,
+) -> AsyncIterator[Any]:
+    """Hold a session-level PostgreSQL advisory lock on a single dedicated connection."""
+    lock_id = _resolve_advisory_lock_id(lock_key)
+    acquire = getattr(conn_or_pool, "acquire", None)
+
+    if callable(acquire):
+        ctx = acquire()
+        if inspect.iscoroutine(ctx):
+            ctx = await ctx
+        async with ctx as conn:
+            await conn.execute("SELECT pg_advisory_lock($1)", lock_id)
+            try:
+                yield conn
+            finally:
+                await conn.execute("SELECT pg_advisory_unlock($1)", lock_id)
+    else:
+        await conn_or_pool.execute("SELECT pg_advisory_lock($1)", lock_id)
+        try:
+            yield conn_or_pool
+        finally:
+            await conn_or_pool.execute("SELECT pg_advisory_unlock($1)", lock_id)
+
+
+async def initialize_neo4j_schema_locked(
+    neo4j_store: "Neo4jGraphStore",
+    pg_conn_or_pool: Any,
+    *,
+    lock_key: str | int = DEFAULT_VECTOR_MIGRATION_LOCK_KEY,
+    timeout_seconds: float = DEFAULT_VECTOR_INDEX_TIMEOUT_SECONDS,
+) -> Dict[str, List[str]]:
+    """Serialize Neo4j schema and vector index upgrades with a PostgreSQL advisory lock."""
+    async with postgres_advisory_lock(pg_conn_or_pool, lock_key=lock_key):
+        return await neo4j_store.initialize_schema(timeout_seconds=timeout_seconds)
+
+
+def _vector_index_matches(
+    record: Mapping[str, Any],
+    *,
+    expected_label: str,
+    expected_dim: int,
+) -> bool:
+    """Return True if an existing index record matches the expected Cortex vector index config."""
+    state = str(record.get("state") or "").upper()
+    if state == "FAILED":
+        return False
+
+    index_type = str(record.get("type") or "").upper()
+    entity_type = str(record.get("entityType") or "").upper()
+    if index_type != "VECTOR" or entity_type != "NODE":
+        return False
+
+    labels_or_types = record.get("labelsOrTypes")
+    if not isinstance(labels_or_types, Sequence) or isinstance(labels_or_types, (str, bytes)):
+        return False
+    if [str(item) for item in labels_or_types] != [expected_label]:
+        return False
+
+    properties = record.get("properties")
+    if not isinstance(properties, Sequence) or isinstance(properties, (str, bytes)):
+        return False
+    if [str(item) for item in properties] != [VECTOR_INDEX_PROPERTY]:
+        return False
+
+    options = record.get("options")
+    if not isinstance(options, Mapping):
+        return False
+    index_config = options.get("indexConfig")
+    if not isinstance(index_config, Mapping):
+        return False
+
+    dims = index_config.get("vector.dimensions")
+    if isinstance(dims, bool) or not isinstance(dims, int) or dims != expected_dim:
+        return False
+
+    similarity = str(index_config.get("vector.similarity_function") or "").lower()
+    if similarity != VECTOR_SIMILARITY_FUNCTION:
+        return False
+
+    return True
+
+
+def _build_create_vector_index_cypher(index_name: str, label: str, embedding_dim: int) -> str:
+    return (
+        f"CREATE VECTOR INDEX {index_name} IF NOT EXISTS\n"
+        f"FOR (n:{label}) ON (n.{VECTOR_INDEX_PROPERTY})\n"
+        "OPTIONS {indexConfig: {\n"
+        f"  `vector.dimensions`: {embedding_dim},\n"
+        f"  `vector.similarity_function`: '{VECTOR_SIMILARITY_FUNCTION}'\n"
+        "}};"
+    )
+
+
+def _vector_hit_sort_key(item: Mapping[str, Any]) -> tuple[float, tuple[str, ...], str]:
+    sorted_labels = tuple(sorted(str(lbl) for lbl in (item.get("labels") or [])))
+    node_id = "" if item.get("id") is None else str(item["id"])
+    return (-float(item["score"]), sorted_labels, node_id)
+
+
+def _vector_hit_identity(item: Mapping[str, Any]) -> tuple[tuple[str, ...], str]:
+    sorted_labels = tuple(sorted(str(lbl) for lbl in (item.get("labels") or [])))
+    node_id = "" if item.get("id") is None else str(item["id"])
+    return (sorted_labels, node_id)
+
+
+async def _consume_result(result: Any) -> None:
+    """Consume a Neo4j AsyncResult so DDL and procedure errors surface immediately."""
+    consume = getattr(result, "consume", None)
+    if callable(consume):
+        await consume()
 
 
 class DependencyCycleError(ValueError):
@@ -167,13 +413,13 @@ class Neo4jGraphStore:
         uri: str,
         user: str,
         password: str,
-        embedding_dim: int = 1536,
+        embedding_dim: int = DEFAULT_EMBEDDING_DIMENSION,
         tx_timeout: float = DEFAULT_TX_TIMEOUT,
     ) -> None:
         self.uri = uri
         self.user = user
         self.password = password
-        self.embedding_dim = embedding_dim
+        self.embedding_dim = _validate_positive_int(embedding_dim, "embedding_dim")
         self.tx_timeout = _validate_timeout(tx_timeout)
         self._driver: Optional[AsyncDriver] = None
 
@@ -188,34 +434,251 @@ class Neo4jGraphStore:
             await self._driver.close()
             self._driver = None
 
-    async def initialize_schema(self) -> None:
-        """Initialize uniqueness constraints and vector indexes."""
+    async def _inspect_cortex_vector_indexes(self, session: Any) -> Dict[str, Mapping[str, Any]]:
+        """Inspect existing Neo4j index metadata for the two Cortex vector indexes only."""
+        index_names = [name for name, _ in CORTEX_VECTOR_INDEXES]
+        result = await session.run(
+            """
+            SHOW INDEXES
+            YIELD name, state, type, entityType, labelsOrTypes, properties, options
+            WHERE name IN $names
+            """,
+            names=index_names,
+        )
+        rows = await result.data()
+        allowed = set(index_names)
+        existing: Dict[str, Mapping[str, Any]] = {}
+        for row in rows:
+            name = row.get("name")
+            if isinstance(name, str) and name in allowed:
+                existing[name] = row
+        return existing
+
+    async def _await_vector_index(self, session: Any, index_name: str, timeout_seconds: float) -> None:
+        """Wait for a Neo4j vector index to come online."""
+        timeout_int = max(1, int(math.ceil(timeout_seconds)))
+        result = await session.run(
+            "CALL db.awaitIndex($index_name, $timeout_seconds)",
+            index_name=index_name,
+            timeout_seconds=timeout_int,
+        )
+        await _consume_result(result)
+
+    async def ensure_vector_indexes(
+        self,
+        *,
+        timeout_seconds: float = DEFAULT_VECTOR_INDEX_TIMEOUT_SECONDS,
+    ) -> Dict[str, List[str]]:
+        """Ensure Cortex vector indexes match embedding_dim without dropping graph facts."""
         assert self._driver is not None, "Neo4j driver is not connected."
-        queries = [
+        validated_timeout = _validate_positive_timeout(timeout_seconds)
+        report: Dict[str, List[str]] = {"created": [], "rebuilt": [], "unchanged": []}
+
+        async with self._driver.session() as session:
+            existing = await self._inspect_cortex_vector_indexes(session)
+            for index_name, label in CORTEX_VECTOR_INDEXES:
+                record = existing.get(index_name)
+                if record is None:
+                    create_cypher = _build_create_vector_index_cypher(
+                        index_name, label, self.embedding_dim
+                    )
+                    res = await session.run(create_cypher)
+                    await _consume_result(res)
+                    report["created"].append(index_name)
+                elif not _vector_index_matches(
+                    record,
+                    expected_label=label,
+                    expected_dim=self.embedding_dim,
+                ):
+                    drop_res = await session.run(f"DROP INDEX {index_name} IF EXISTS")
+                    await _consume_result(drop_res)
+                    create_cypher = _build_create_vector_index_cypher(
+                        index_name, label, self.embedding_dim
+                    )
+                    create_res = await session.run(create_cypher)
+                    await _consume_result(create_res)
+                    report["rebuilt"].append(index_name)
+                else:
+                    report["unchanged"].append(index_name)
+
+            for index_name, _ in CORTEX_VECTOR_INDEXES:
+                await self._await_vector_index(session, index_name, validated_timeout)
+
+        return report
+
+    async def initialize_schema(
+        self,
+        *,
+        timeout_seconds: float = DEFAULT_VECTOR_INDEX_TIMEOUT_SECONDS,
+    ) -> Dict[str, List[str]]:
+        """Initialize uniqueness constraints and upgrade/await Cortex vector indexes."""
+        assert self._driver is not None, "Neo4j driver is not connected."
+        validated_timeout = _validate_positive_timeout(timeout_seconds)
+        constraint_queries = [
             "CREATE CONSTRAINT unique_code_entity IF NOT EXISTS FOR (e:CodeEntity) REQUIRE e.id IS UNIQUE;",
             "CREATE CONSTRAINT unique_decision IF NOT EXISTS FOR (d:ArchitecturalDecision) REQUIRE d.id IS UNIQUE;",
             "CREATE CONSTRAINT unique_episode_receipt IF NOT EXISTS FOR (r:EpisodeReceipt) REQUIRE r.event_id IS UNIQUE;",
             "CREATE CONSTRAINT unique_dependency_lock IF NOT EXISTS FOR (l:DependencyLock) REQUIRE l.id IS UNIQUE;",
-            f"""
-            CREATE VECTOR INDEX entity_embeddings IF NOT EXISTS
-            FOR (e:CodeEntity) ON (e.embedding)
-            OPTIONS {{indexConfig: {{
-              `vector.dimensions`: {self.embedding_dim},
-              `vector.similarity_function`: 'cosine'
-            }}}};
-            """,
-            f"""
-            CREATE VECTOR INDEX decision_embeddings IF NOT EXISTS
-            FOR (d:ArchitecturalDecision) ON (d.embedding)
-            OPTIONS {{indexConfig: {{
-              `vector.dimensions`: {self.embedding_dim},
-              `vector.similarity_function`: 'cosine'
-            }}}};
-            """,
         ]
         async with self._driver.session() as session:
-            for q in queries:
-                await session.run(q)
+            for q in constraint_queries:
+                res = await session.run(q)
+                await _consume_result(res)
+
+        return await self.ensure_vector_indexes(timeout_seconds=validated_timeout)
+
+    async def backfill_embeddings(
+        self,
+        embedder: Embedder,
+        batch_size: int = DEFAULT_BACKFILL_BATCH_SIZE,
+    ) -> int:
+        """Backfill missing or stale node embeddings in bounded, CAS-guarded batches."""
+        assert self._driver is not None, "Neo4j driver is not connected."
+        validated_batch_size = _validate_positive_int(batch_size, "batch_size")
+
+        model_name = getattr(embedder, "model_name", "")
+        if not isinstance(model_name, str) or not model_name.strip():
+            raise ValueError("embedder.model_name must be a non-empty string.")
+        model_name = model_name.strip()
+
+        embedder_dim = _validate_positive_int(getattr(embedder, "dimension", None), "embedder.dimension")
+        if embedder_dim != self.embedding_dim:
+            raise EmbeddingDimensionError(
+                f"Embedder dimension mismatch for model '{model_name}': "
+                f"store expects {self.embedding_dim}, embedder produces {embedder_dim}."
+            )
+
+        text_field_keys = list(EMBEDDING_TEXT_FIELDS)
+        field_projection = ",\n".join(f"             {field}: n.{field}" for field in text_field_keys)
+        total_updated = 0
+
+        async with self._driver.session() as session:
+            for _index_name, label in CORTEX_VECTOR_INDEXES:
+                after_element_id: Optional[str] = None
+                select_cypher = (
+                    f"MATCH (n:{label})\n"
+                    "WHERE ($after_element_id IS NULL OR elementId(n) > $after_element_id)\n"
+                    "  AND (\n"
+                    "      n.embedding IS NULL\n"
+                    "      OR n.embedding_model IS NULL\n"
+                    "      OR n.embedding_model <> $model_name\n"
+                    "      OR size(n.embedding) <> $dimension\n"
+                    "  )\n"
+                    "RETURN elementId(n) AS element_id,\n"
+                    "       n.id AS id,\n"
+                    "       labels(n) AS labels,\n"
+                    "       n.embedding_model AS embedding_model,\n"
+                    "       n.embedding IS NOT NULL AS has_embedding,\n"
+                    "       CASE WHEN n.embedding IS NOT NULL THEN size(n.embedding) ELSE NULL END AS embedding_dim,\n"
+                    "       {\n"
+                    f"{field_projection}\n"
+                    "       } AS text_fields\n"
+                    "ORDER BY elementId(n) ASC\n"
+                    "LIMIT $batch_size"
+                )
+                update_cypher = (
+                    "UNWIND $items AS item\n"
+                    f"MATCH (n:{label})\n"
+                    "WHERE elementId(n) = item.element_id\n"
+                    "  AND ((n.id IS NULL AND item.expected_id IS NULL) OR n.id = item.expected_id)\n"
+                    "  AND ALL(k IN $text_field_keys WHERE\n"
+                    "      (n[k] IS NULL AND item.expected_fields[k] IS NULL)\n"
+                    "      OR n[k] = item.expected_fields[k]\n"
+                    "  )\n"
+                    "  AND (\n"
+                    "      (n.embedding_model IS NULL AND item.expected_model IS NULL)\n"
+                    "      OR n.embedding_model = item.expected_model\n"
+                    "  )\n"
+                    "  AND (\n"
+                    "      (item.expected_has_embedding = false AND n.embedding IS NULL)\n"
+                    "      OR (\n"
+                    "          item.expected_has_embedding = true\n"
+                    "          AND n.embedding IS NOT NULL\n"
+                    "          AND size(n.embedding) = item.expected_embedding_dim\n"
+                    "      )\n"
+                    "  )\n"
+                    "  AND (\n"
+                    "      n.embedding IS NULL\n"
+                    "      OR n.embedding_model IS NULL\n"
+                    "      OR n.embedding_model <> $model_name\n"
+                    "      OR size(n.embedding) <> $dimension\n"
+                    "  )\n"
+                    "SET n.embedding = item.embedding,\n"
+                    "    n.embedding_model = $model_name\n"
+                    "RETURN count(n) AS updated_count"
+                )
+
+                while True:
+                    result = await session.run(
+                        select_cypher,
+                        after_element_id=after_element_id,
+                        model_name=model_name,
+                        dimension=self.embedding_dim,
+                        batch_size=validated_batch_size,
+                    )
+                    rows = await result.data()
+                    if not rows:
+                        break
+
+                    texts: List[str] = []
+                    snapshots: List[Dict[str, Any]] = []
+                    for row in rows:
+                        raw_fields = row.get("text_fields")
+                        text_fields = dict(raw_fields) if isinstance(raw_fields, Mapping) else {}
+                        expected_fields = {k: text_fields.get(k) for k in text_field_keys}
+                        node_id = row.get("id")
+                        labels = [str(lbl) for lbl in (row.get("labels") or [label])]
+                        texts.append(
+                            build_node_embedding_text(
+                                labels,
+                                expected_fields,
+                                node_id=None if node_id is None else str(node_id),
+                            )
+                        )
+                        snapshots.append(
+                            {
+                                "element_id": row["element_id"],
+                                "expected_id": node_id,
+                                "expected_fields": expected_fields,
+                                "expected_model": row.get("embedding_model"),
+                                "expected_has_embedding": bool(row.get("has_embedding", False)),
+                                "expected_embedding_dim": row.get("embedding_dim"),
+                            }
+                        )
+
+                    raw_vectors = await embedder.embed(texts)
+                    if len(raw_vectors) != len(snapshots):
+                        raise ValueError(
+                            f"Embedder returned {len(raw_vectors)} vectors for {len(snapshots)} nodes."
+                        )
+
+                    items = []
+                    for idx, (snapshot, raw_vector) in enumerate(zip(snapshots, raw_vectors)):
+                        vector = _validate_embedding_vector(
+                            raw_vector,
+                            self.embedding_dim,
+                            label=f"embedding[{idx}]",
+                        )
+                        items.append({**snapshot, "embedding": vector})
+
+                    async def _write_batch(tx: Any) -> int:
+                        res = await tx.run(
+                            update_cypher,
+                            items=items,
+                            text_field_keys=text_field_keys,
+                            model_name=model_name,
+                            dimension=self.embedding_dim,
+                        )
+                        record = await res.single()
+                        return int(record["updated_count"] if record else 0)
+
+                    total_updated += await session.execute_write(_write_batch)
+
+                    if len(rows) < validated_batch_size:
+                        break
+                    after_element_id = rows[-1]["element_id"]
+
+        return total_updated
 
     async def upsert_node(self, node: GraphNode) -> None:
         """Upsert a code or architectural node with its metadata and embedding."""
@@ -285,19 +748,67 @@ class Neo4jGraphStore:
             record = await result.single()
             return int(record["updated_count"] if record else 0)
 
-    async def vector_search(self, embedding: List[float], top_k: int = 10) -> List[Dict[str, Any]]:
-        """Perform cosine similarity search on code entity vector embeddings."""
+    async def vector_search(
+        self,
+        embedding: Sequence[float],
+        top_k: int = DEFAULT_VECTOR_TOP_K,
+    ) -> List[Dict[str, Any]]:
+        """Perform cosine similarity search across entity and decision vector indexes."""
         assert self._driver is not None, "Neo4j driver is not connected."
+        validated_top_k = _validate_positive_int(top_k, "top_k")
+        query_vector = _validate_embedding_vector(embedding, self.embedding_dim, label="embedding")
+
         cypher = """
-        CALL db.index.vector.queryNodes('entity_embeddings', $top_k, $embedding)
+        CALL db.index.vector.queryNodes($index_name, $top_k, $embedding)
         YIELD node, score
-        RETURN node.id AS id, node.name AS name, labels(node) AS labels, score
-        ORDER BY score DESC
+        RETURN node.id AS id,
+               node.name AS name,
+               labels(node) AS labels,
+               score,
+               node.embedding_model AS embedding_model,
+               properties(node) AS properties
+        ORDER BY score DESC, node.id ASC
         """
+        best_by_identity: Dict[tuple[tuple[str, ...], str], Dict[str, Any]] = {}
+
         async with self._driver.session() as session:
-            result = await session.run(cypher, top_k=top_k, embedding=embedding)
-            records = await result.data()
-            return records
+            for index_name, _label in CORTEX_VECTOR_INDEXES:
+                result = await session.run(
+                    cypher,
+                    index_name=index_name,
+                    top_k=validated_top_k,
+                    embedding=query_vector,
+                )
+                records = await result.data()
+                for record in records:
+                    raw_score = record.get("score")
+                    if isinstance(raw_score, bool) or not isinstance(raw_score, numbers.Real):
+                        continue
+                    score = float(raw_score)
+                    if not math.isfinite(score):
+                        continue
+
+                    item: Dict[str, Any] = {
+                        "id": record.get("id"),
+                        "name": record.get("name"),
+                        "labels": [str(lbl) for lbl in (record.get("labels") or [])],
+                        "score": score,
+                    }
+                    if record.get("embedding_model") is not None:
+                        item["embedding_model"] = record["embedding_model"]
+                    raw_props = record.get("properties")
+                    if isinstance(raw_props, Mapping):
+                        item["properties"] = {
+                            k: v for k, v in raw_props.items() if k != VECTOR_INDEX_PROPERTY
+                        }
+
+                    identity = _vector_hit_identity(item)
+                    previous = best_by_identity.get(identity)
+                    if previous is None or _vector_hit_sort_key(item) < _vector_hit_sort_key(previous):
+                        best_by_identity[identity] = item
+
+        merged = sorted(best_by_identity.values(), key=_vector_hit_sort_key)
+        return merged[:validated_top_k]
 
     async def traverse_dependencies(
         self,
