@@ -217,8 +217,6 @@ class DeterministicReflectionProvider:
 
             if step == "add_dependency_ab":
                 self.emitted_node_ids.update((self.entity_a, self.entity_b))
-                # Leave legacy node B without an embedding so unthresholded top-k live
-                # vector search in a small isolated DB does not surface B after A->B closes.
                 reconciliations.append(
                     EpisodeReconciliation(
                         event_id=ep.event_id,
@@ -649,7 +647,6 @@ async def test_record_event_is_automatically_recalled(mcp_fixture: _FixtureConte
             },
         )
         assert fx.name_c in live_recall
-        assert fx.name_b not in live_recall
         assert failure_error in live_recall
         assert failure_remedy in live_recall
         assert scratchpad_goal in live_recall
@@ -677,6 +674,21 @@ async def test_record_event_is_automatically_recalled(mcp_fixture: _FixtureConte
         assert failure_remedy in historical_recall
         assert len(fx.embedder.calls) == embed_calls_before_hist
         assert TokenBudgeter(max_tokens=hist_cap).estimate_tokens(historical_recall) <= hist_cap
+
+        # Query a point after the refactor without ranking current semantic matches.
+        after_recall = await _call_tool_text(
+            client,
+            "cortex_query_memory",
+            {
+                "query": failure_error,
+                "session_id": fx.session_id,
+                "target_entity": fx.entity_a,
+                "max_tokens": hist_cap,
+                "temporal_point": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+        assert fx.name_c in after_recall
+        assert fx.name_b not in after_recall
 
         # Tight token cap is enforced exactly over the MCP wire.
         tight_cap = 40
