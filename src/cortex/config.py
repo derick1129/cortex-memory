@@ -1,7 +1,29 @@
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+DEFAULT_EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
+DEFAULT_EMBEDDING_DIMENSION = 384
+_KNOWN_DEFAULT_MODEL_DIMENSIONS: dict[str, int] = {
+    DEFAULT_EMBEDDING_MODEL.lower(): DEFAULT_EMBEDDING_DIMENSION,
+}
+
+
+def resolve_known_embedding_dimension(model_name: str) -> Optional[int]:
+    """Return the embedding dimension for a known FastEmbed model without loading weights."""
+    normalized = model_name.strip().lower()
+    if not normalized:
+        return None
+    if normalized in _KNOWN_DEFAULT_MODEL_DIMENSIONS:
+        return _KNOWN_DEFAULT_MODEL_DIMENSIONS[normalized]
+
+    from fastembed import TextEmbedding
+
+    try:
+        return int(TextEmbedding.get_embedding_size(model_name.strip()))
+    except ValueError:
+        return None
 
 
 class CortexConfig(BaseSettings):
@@ -18,8 +40,15 @@ class CortexConfig(BaseSettings):
     llm_provider: Literal["disabled", "anthropic"] = Field(default="disabled")
     llm_api_key: Optional[SecretStr] = Field(default=None)
     llm_model: str = Field(default="")
-    embedding_model: str = Field(default="BAAI/bge-small-en-v1.5")
-    embedding_dimension: int = Field(default=1536)
+    embedding_model: str = Field(default=DEFAULT_EMBEDDING_MODEL)
+    embedding_dimension: int = Field(default=DEFAULT_EMBEDDING_DIMENSION, gt=0)
+
+    @field_validator("embedding_dimension", mode="before")
+    @classmethod
+    def _reject_bool_embedding_dimension(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("CORTEX_EMBEDDING_DIMENSION must be a positive integer.")
+        return value
 
     @model_validator(mode="after")
     def _validate_llm_configuration(self) -> "CortexConfig":
@@ -27,6 +56,34 @@ class CortexConfig(BaseSettings):
             raise ValueError(
                 "CORTEX_LLM_MODEL must be explicitly set when CORTEX_LLM_PROVIDER is enabled."
             )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_embedding_configuration(self) -> "CortexConfig":
+        model_name = self.embedding_model.strip()
+        if not model_name:
+            raise ValueError("CORTEX_EMBEDDING_MODEL must be a non-empty model name.")
+        self.embedding_model = model_name
+
+        explicit_dimension = "embedding_dimension" in self.model_fields_set
+        known_dimension = resolve_known_embedding_dimension(model_name)
+
+        if known_dimension is None:
+            if not explicit_dimension:
+                raise ValueError(
+                    f"Unknown embedding model '{model_name}': "
+                    "set CORTEX_EMBEDDING_DIMENSION explicitly or choose a supported FastEmbed model."
+                )
+            return self
+
+        if explicit_dimension and self.embedding_dimension != known_dimension:
+            raise ValueError(
+                f"Embedding dimension mismatch for model '{model_name}': "
+                f"model produces {known_dimension} dimensions, "
+                f"but CORTEX_EMBEDDING_DIMENSION was explicitly set to {self.embedding_dimension}."
+            )
+
+        self.embedding_dimension = known_dimension
         return self
 
     model_config = SettingsConfigDict(
