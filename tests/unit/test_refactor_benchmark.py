@@ -595,3 +595,689 @@ def test_cli_validate_only(tmp_path: Path) -> None:
     assert payload["metadata"]["repetitions"] == 3
     assert payload["metadata"]["scenario_turns"] == 50
     assert payload["metadata"]["percentile_method"] == "linear_interpolation_r7"
+
+
+def _mini_exec_scenario(fixture_dir: Path, *, include_exec_checkpoint: bool = False) -> dict[str, Any]:
+    checkpoints: list[dict[str, Any]] = []
+    assertions: list[str] = []
+    if include_exec_checkpoint:
+        checkpoints.append(
+            {
+                "id": "cp_exec_test",
+                "category": "final_functional_test",
+                "turn": 1,
+                "verifier": {
+                    "type": "command_exit_zero",
+                    "command": ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"],
+                },
+            }
+        )
+        assertions.append("cp_exec_test")
+    return {
+        "metadata": {
+            "scenario_id": "mini-exec-test",
+            "version": "1.0.0",
+            "fixture_path": str(fixture_dir),
+            "expected_turns": 1,
+            "working_window_turns": 5,
+            "context_budget_tokens": 2000,
+            "default_context_ceiling": 2500,
+        },
+        "turns": [
+            {
+                "turn": 1,
+                "phase": "verification",
+                "prompt": "Run tests.",
+                "target_entity": "tests/test_billing.py",
+                "event_type": "tool_call",
+                "outcome_status": "SUCCESS",
+                "assertions": assertions,
+                "memory_actions": {"record_event": True, "query_memory": True},
+            }
+        ],
+        "checkpoints": checkpoints,
+    }
+
+
+def test_execution_tools_and_checkpoints_fail_closed_without_sandbox(tmp_path: Path) -> None:
+    harness = _load_harness()
+    ws = tmp_path / "ws"
+    shutil.copytree(FIXTURE_DIR, ws)
+
+    with pytest.raises(harness.SandboxUnavailableError, match="isolated container"):
+        harness.execute_repo_tool(ws, "run_tests", {})
+
+    cp = {
+        "id": "cp_exec",
+        "category": "final_functional_test",
+        "verifier": {"type": "command_exit_zero", "command": ["python3", "-c", "print(1)"]},
+    }
+    with pytest.raises(harness.SandboxUnavailableError, match="isolated container"):
+        harness.evaluate_checkpoint(cp, ws, response_text="", memory_events=[])
+
+    # With an injected runner, both route through it without substituting host sys.executable.
+    recorded: list[tuple[Path, list[str], float | None]] = []
+
+    class FakeRunner:
+        def verify_available(self) -> None:
+            return None
+
+        def run(
+            self,
+            *,
+            workspace: Path,
+            command: Any,
+            timeout_seconds: float | None = None,
+        ) -> Any:
+            recorded.append((workspace, list(command), timeout_seconds))
+            return harness.CommandResult(returncode=0, stdout="OK", stderr="", timed_out=False)
+
+    fake = FakeRunner()
+    tool_res = harness.execute_repo_tool(ws, "run_tests", {}, command_runner=fake)
+    assert tool_res["ok"] is True
+    cp_res = harness.evaluate_checkpoint(cp, ws, response_text="", memory_events=[], command_runner=fake)
+    assert cp_res["passed"] is True
+    assert recorded[0][1][0] == "python3"
+    assert recorded[1][1][0] == "python3"
+
+
+def test_docker_sandbox_runner_hardening_env_timeout_and_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = _load_harness()
+    ws = tmp_path / "fixture_ws"
+    ws.mkdir()
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-secret-anthropic")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-openai")
+    monkeypatch.setenv("CORTEX_POSTGRES_URL", "postgresql://secret/db")
+    monkeypatch.setenv("UNRELATED_SECRET", "top-secret")
+
+    runner = harness.DockerSandboxRunner(
+        image="python:3.12-slim",
+        timeout_seconds=12.0,
+        memory_limit="128m",
+        cpus=0.5,
+        pids_limit=32,
+    )
+    argv = runner.build_run_args(
+        workspace=ws,
+        command=["python3", "-m", "unittest"],
+        container_name="cortex-bench-exec-test",
+    )
+    assert "--rm" in argv
+    assert "--network" in argv and argv[argv.index("--network") + 1] == "none"
+    assert "--read-only" in argv
+    assert "--cap-drop" in argv and argv[argv.index("--cap-drop") + 1] == "ALL"
+    assert "--security-opt" in argv and argv[argv.index("--security-opt") + 1] == "no-new-privileges"
+    assert "--ipc" in argv and argv[argv.index("--ipc") + 1] == "none"
+    assert "--user" in argv and argv[argv.index("--user") + 1] == "65534:65534"
+    assert "--pids-limit" in argv and argv[argv.index("--pids-limit") + 1] == "32"
+    assert "--memory" in argv and argv[argv.index("--memory") + 1] == "128m"
+    assert "--memory-swap" in argv and argv[argv.index("--memory-swap") + 1] == "128m"
+    assert "--cpus" in argv and argv[argv.index("--cpus") + 1] == "0.5"
+    assert f"{ws.resolve()}:/workspace:ro" in argv
+    joined = " ".join(argv)
+    assert "sk-secret-anthropic" not in joined
+    assert "sk-secret-openai" not in joined
+    assert "top-secret" not in joined
+    assert str(REPO_ROOT) not in joined
+
+    # Verify minimal env, timeout cleanup with docker rm -f, and fail-closed on exit 125.
+    calls: list[tuple[list[str], dict[str, str], float]] = []
+
+    def fake_timeout(cmd: Any, *, timeout: float, env: Any) -> Any:
+        calls.append((list(cmd), dict(env), timeout))
+        if cmd[1] == "run":
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout, output="partial", stderr="hung")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(runner, "_run_host", fake_timeout)
+    timed = runner.run(workspace=ws, command=["python3", "-c", "pass"])
+    assert timed.timed_out is True
+    assert timed.returncode == 124
+    assert calls[0][2] == 12.0
+    assert "ANTHROPIC_API_KEY" not in calls[0][1]
+    assert "OPENAI_API_KEY" not in calls[0][1]
+    assert "CORTEX_POSTGRES_URL" not in calls[0][1]
+    assert "UNRELATED_SECRET" not in calls[0][1]
+    assert calls[1][0][:3] == ["docker", "rm", "-f"]
+
+    def fake_daemon_err(cmd: Any, *, timeout: float, env: Any) -> Any:
+        return subprocess.CompletedProcess(cmd, 125, "", "Unable to find image")
+
+    monkeypatch.setattr(runner, "_run_host", fake_daemon_err)
+    with pytest.raises(harness.SandboxUnavailableError, match="exit 125"):
+        runner.run(workspace=ws, command=["python3", "-c", "pass"])
+
+    # verify_available fails closed when docker binary is missing or image is missing.
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    with pytest.raises(harness.SandboxUnavailableError, match="not found"):
+        runner.verify_available()
+
+
+@pytest.mark.asyncio
+async def test_run_benchmark_fails_closed_for_exec_checkpoint_without_runner(tmp_path: Path) -> None:
+    harness = _load_harness()
+
+    class NeverCalledAgent:
+        async def run_turn(self, request: Any) -> Any:
+            raise AssertionError("Agent must not run when sandbox is missing")
+
+    scenario = _mini_exec_scenario(FIXTURE_DIR, include_exec_checkpoint=True)
+    with pytest.raises(harness.SandboxUnavailableError, match="command_runner"):
+        await harness.run_benchmark(
+            scenario=scenario,
+            fixture_dir=FIXTURE_DIR,
+            model="fake-model",
+            repetitions=1,
+            agent=NeverCalledAgent(),
+            memory_client_factory=lambda ns: harness.InMemoryFakeMemoryClient(ns),
+            workspace_root=tmp_path / "ws",
+        )
+
+
+@pytest.mark.asyncio
+async def test_live_adapters_require_sandbox_and_route_run_tests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+
+    harness = _load_harness()
+    ws = tmp_path / "ws"
+    shutil.copytree(FIXTURE_DIR, ws)
+
+    with pytest.raises(harness.SandboxUnavailableError):
+        harness.AnthropicAgentAdapter(api_key="fake", command_runner=None)  # type: ignore[arg-type]
+    with pytest.raises(harness.SandboxUnavailableError):
+        harness.OpenAIAgentAdapter(api_key="fake", command_runner=None)  # type: ignore[arg-type]
+
+    # Fail test if host subprocess.run is ever invoked by adapter tool execution.
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Host subprocess.run forbidden")),
+    )
+
+    sandbox_calls: list[list[str]] = []
+
+    class FakeRunner:
+        def verify_available(self) -> None:
+            return None
+
+        def run(self, *, workspace: Path, command: Any, timeout_seconds: float | None = None) -> Any:
+            sandbox_calls.append(list(command))
+            return harness.CommandResult(returncode=0, stdout="sandbox ok", stderr="", timed_out=False)
+
+    # Fake anthropic SDK module returning one run_tests tool_use then final text.
+    class FakeAnthropicStream:
+        def __init__(self, msg: Any) -> None:
+            self._msg = msg
+
+        async def __aenter__(self) -> Any:
+            return self
+
+        async def __aexit__(self, *args: Any) -> bool:
+            return False
+
+        def __aiter__(self) -> Any:
+            return self
+
+        async def __anext__(self) -> Any:
+            raise StopAsyncIteration
+
+        async def get_final_message(self) -> Any:
+            return self._msg
+
+    ant_step = {"n": 0}
+
+    class FakeAsyncAnthropic:
+        def __init__(self, **kwargs: Any) -> None:
+            self.messages = self
+
+        def stream(self, **kwargs: Any) -> Any:
+            ant_step["n"] += 1
+            usage = types.SimpleNamespace(
+                input_tokens=10, output_tokens=5, cache_read_input_tokens=0, cache_creation_input_tokens=0
+            )
+            if ant_step["n"] == 1:
+                tool_block = types.SimpleNamespace(type="tool_use", id="tu1", name="run_tests", input={})
+                return FakeAnthropicStream(types.SimpleNamespace(usage=usage, content=[tool_block]))
+            text_block = types.SimpleNamespace(type="text", text="done")
+            return FakeAnthropicStream(types.SimpleNamespace(usage=usage, content=[text_block]))
+
+    monkeypatch.setitem(sys.modules, "anthropic", types.SimpleNamespace(AsyncAnthropic=FakeAsyncAnthropic))
+
+    # Fake openai SDK module returning one run_tests tool_call then final text.
+    oa_step = {"n": 0}
+
+    class FakeMessage:
+        def __init__(self, content: str, tool_calls: list[Any]) -> None:
+            self.content = content
+            self.tool_calls = tool_calls
+
+        def model_dump(self, exclude_none: bool = True) -> dict[str, Any]:
+            return {"role": "assistant", "content": self.content}
+
+    class FakeAsyncOpenAI:
+        def __init__(self, **kwargs: Any) -> None:
+            self.chat = types.SimpleNamespace(completions=self)
+
+        async def create(self, **kwargs: Any) -> Any:
+            oa_step["n"] += 1
+            usage = types.SimpleNamespace(prompt_tokens=10, completion_tokens=5, prompt_tokens_details=None)
+            if oa_step["n"] == 1:
+                tc = types.SimpleNamespace(
+                    id="tc1", function=types.SimpleNamespace(name="run_tests", arguments="{}")
+                )
+                msg = FakeMessage("", [tc])
+            else:
+                msg = FakeMessage("done", [])
+            return types.SimpleNamespace(usage=usage, choices=[types.SimpleNamespace(message=msg)])
+
+    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(AsyncOpenAI=FakeAsyncOpenAI))
+
+    req = harness.AgentTurnRequest(
+        arm="baseline",
+        pair_id=1,
+        turn=1,
+        prompt="Run tests",
+        workspace_path=str(ws),
+        memory_namespace="ns",
+        history=[],
+        injected_memory="",
+        tools=harness.REPO_TOOL_SCHEMAS,
+        model="fake",
+    )
+    runner = FakeRunner()
+    ant_resp = await harness.AnthropicAgentAdapter("fake-key", command_runner=runner).run_turn(req)
+    oa_resp = await harness.OpenAIAgentAdapter("fake-key", command_runner=runner).run_turn(req)
+    assert ant_resp.success is True
+    assert oa_resp.success is True
+    assert len(sandbox_calls) == 2
+    assert all(cmd[:3] == ["python3", "-m", "unittest"] for cmd in sandbox_calls)
+
+
+def test_store_isolation_validation_and_env_sanitization(monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = _load_harness()
+
+    # Refuse shared default Postgres
+    with pytest.raises(harness.StoreIsolationError, match="default Postgres"):
+        harness.assert_isolated_store_config(
+            harness.ProvisionedStoreConfig(
+                namespace="ns-1",
+                postgres_url="postgresql://cortex:unique_pw@localhost:5432/cortex_memory",
+                neo4j_uri="bolt://127.0.0.1:49001",
+                neo4j_user="neo4j",
+                neo4j_password="unique_neo_pw",
+            )
+        )
+
+    # Refuse shared default password
+    with pytest.raises(harness.StoreIsolationError, match="default Postgres password"):
+        harness.assert_isolated_store_config(
+            harness.ProvisionedStoreConfig(
+                namespace="ns-1",
+                postgres_url="postgresql://cortex:cortex_secure_password@127.0.0.1:49000/cortex_arm1",
+                neo4j_uri="bolt://127.0.0.1:49001",
+                neo4j_user="neo4j",
+                neo4j_password="unique_neo_pw",
+            )
+        )
+
+    # Refuse shared default Neo4j port
+    with pytest.raises(harness.StoreIsolationError, match="default Neo4j"):
+        harness.assert_isolated_store_config(
+            harness.ProvisionedStoreConfig(
+                namespace="ns-1",
+                postgres_url="postgresql://cortex:unique_pw@127.0.0.1:49000/cortex_arm1",
+                neo4j_uri="bolt://localhost:7687",
+                neo4j_user="neo4j",
+                neo4j_password="unique_neo_pw",
+            )
+        )
+
+    # Valid isolated store accepted, duplicate target rejected
+    good = harness.ProvisionedStoreConfig(
+        namespace="ns-1",
+        postgres_url="postgresql://cortex:unique_pw@127.0.0.1:49000/cortex_arm1",
+        neo4j_uri="bolt://127.0.0.1:49001",
+        neo4j_user="neo4j",
+        neo4j_password="unique_neo_pw",
+    )
+    seen_pg: set[tuple[str, int, str]] = set()
+    seen_neo: set[tuple[str, int]] = set()
+    harness.assert_isolated_store_config(good, seen_postgres_targets=seen_pg, seen_neo4j_targets=seen_neo)
+    seen_pg.add(harness._normalize_pg_target(good.postgres_url))
+    seen_neo.add(harness._normalize_neo4j_target(good.neo4j_uri))
+    with pytest.raises(harness.StoreIsolationError, match="reused Postgres"):
+        harness.assert_isolated_store_config(good, seen_postgres_targets=seen_pg, seen_neo4j_targets=seen_neo)
+
+    # MCP env must strip host API keys and unrelated secrets
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-leak-me")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-leak-me-too")
+    monkeypatch.setenv("OTHER_SECRET", "nope")
+    env = harness.build_isolated_mcp_env(good, consolidation_provider="disabled")
+    assert env["CORTEX_POSTGRES_URL"] == good.postgres_url
+    assert env["CORTEX_NEO4J_URI"] == good.neo4j_uri
+    assert env["CORTEX_NEO4J_PASSWORD"] == good.neo4j_password
+    assert "ANTHROPIC_API_KEY" not in env
+    assert "OPENAI_API_KEY" not in env
+    assert "OTHER_SECRET" not in env
+
+
+@pytest.mark.asyncio
+async def test_docker_store_provisioner_secrets_and_partial_failure_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = _load_harness()
+    init_sql = tmp_path / "01-schema.sql"
+    init_sql.write_text("SELECT 1;", encoding="utf-8")
+
+    prov = harness.DockerMemoryStoreProvisioner(
+        init_sql_path=init_sql,
+        readiness_timeout_seconds=1.0,
+        poll_interval_seconds=0.0,
+    )
+
+    recorded: list[tuple[list[str], dict[str, str]]] = []
+    removed: list[str] = []
+
+    def fake_run_fail_neo4j(cmd: Any, *, timeout: float = 30.0, env: Any = None) -> Any:
+        argv = list(cmd)
+        e = dict(env or {})
+        recorded.append((argv, e))
+        if argv[1] == "run" and "postgres:16-alpine" in argv:
+            return subprocess.CompletedProcess(argv, 0, "pg-cid", "")
+        if argv[1] == "run" and "neo4j:5.26-community" in argv:
+            return subprocess.CompletedProcess(argv, 1, "", "neo4j failed to start")
+        if argv[1] == "rm":
+            removed.append(argv[-1])
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(prov, "_run_host", fake_run_fail_neo4j)
+    with pytest.raises(harness.StoreIsolationError, match="neo4j failed"):
+        await prov.provision("ns-pair1-cortex")
+
+    # Postgres password passed via env, never on argv, and Postgres container was cleaned up.
+    pg_argv, pg_env = recorded[0]
+    assert "POSTGRES_PASSWORD" in pg_env
+    assert pg_env["POSTGRES_PASSWORD"] not in " ".join(pg_argv)
+    assert "127.0.0.1::5432" in pg_argv
+    assert any(r.startswith("cortex-bench-pg-") for r in removed)
+
+    # Teardown removes both containers even if the first removal fails.
+    rm_attempts: list[str] = []
+
+    def fake_rm_partial_fail(cmd: Any, *, timeout: float = 30.0, env: Any = None) -> Any:
+        rm_attempts.append(cmd[-1])
+        if len(rm_attempts) == 1:
+            return subprocess.CompletedProcess(cmd, 1, "", "boom")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(prov, "_run_host", fake_rm_partial_fail)
+    store = harness.ProvisionedStoreConfig(
+        namespace="ns-1",
+        postgres_url="postgresql://cortex:pw1@127.0.0.1:49100/cortex_1",
+        neo4j_uri="bolt://127.0.0.1:49101",
+        neo4j_user="neo4j",
+        neo4j_password="pw2",
+        postgres_container="pg-c",
+        neo4j_container="neo-c",
+    )
+    with pytest.raises(harness.StoreIsolationError, match="boom"):
+        await prov.teardown(store)
+    assert rm_attempts == ["pg-c", "neo-c"]
+
+
+@pytest.mark.asyncio
+async def test_run_benchmark_per_arm_store_isolation_and_failure_safe_teardown(tmp_path: Path) -> None:
+    harness = _load_harness()
+    scenario = _mini_exec_scenario(FIXTURE_DIR, include_exec_checkpoint=False)
+
+    provisioned: list[Any] = []
+    torn_down: list[str] = []
+    connected_stores: list[tuple[str, str]] = []
+
+    class FakeProvisioner:
+        def __init__(self, *, reuse_second: bool = False) -> None:
+            self.counter = 0
+            self.reuse_second = reuse_second
+
+        def verify_available(self) -> None:
+            return None
+
+        async def provision(self, namespace: str) -> Any:
+            self.counter += 1
+            idx = 1 if (self.reuse_second and self.counter >= 2) else self.counter
+            store = harness.ProvisionedStoreConfig(
+                namespace=namespace,
+                postgres_url=f"postgresql://cortex:ephem-pw-{idx}@127.0.0.1:{51000 + idx}/cortex_arm_{idx}",
+                neo4j_uri=f"bolt://127.0.0.1:{52000 + idx}",
+                neo4j_user="neo4j",
+                neo4j_password=f"ephem-neo-{idx}",
+                postgres_container=f"fake-pg-{self.counter}",
+                neo4j_container=f"fake-neo-{self.counter}",
+                postgres_db=f"cortex_arm_{idx}",
+                postgres_port=51000 + idx,
+                neo4j_port=52000 + idx,
+                mode="fake_ephemeral",
+            )
+            provisioned.append(store)
+            return store
+
+        async def teardown(self, store: Any) -> None:
+            torn_down.append(store.namespace)
+
+    class FailingCloseClient(harness.InMemoryFakeMemoryClient):
+        async def close(self) -> None:
+            raise RuntimeError("close blew up")
+
+    class BoomAgent:
+        async def run_turn(self, request: Any) -> Any:
+            if request.pair_id == 2 and request.arm == "cortex":
+                raise RuntimeError("agent crashed mid-turn")
+            return harness.AgentTurnResponse(
+                success=True, response_text="ok", input_tokens=100, output_tokens=10, latency_ms=1.0
+            )
+
+    def _make_client(store: Any) -> Any:
+        connected_stores.append((store.postgres_url, store.neo4j_uri))
+        return FailingCloseClient(store.namespace)
+
+    report = await harness.run_benchmark(
+        scenario=scenario,
+        fixture_dir=FIXTURE_DIR,
+        model="fake-model",
+        repetitions=2,
+        agent=BoomAgent(),
+        memory_store_provisioner=FakeProvisioner(),
+        mcp_client_factory=_make_client,
+        workspace_root=tmp_path / "ws_iso",
+    )
+
+    # Distinct Postgres and Neo4j store per Cortex arm, and BOTH torn down even on crash + close error.
+    assert len(provisioned) == 2
+    assert len(set(s.postgres_url for s in provisioned)) == 2
+    assert len(set(s.neo4j_uri for s in provisioned)) == 2
+    assert set(torn_down) == {s.namespace for s in provisioned}
+    assert len(connected_stores) == 2
+    # Passwords must never appear in serialized report output.
+    serialized = json.dumps(report)
+    assert "ephem-pw-" not in serialized
+    assert "ephem-neo-" not in serialized
+    # close() failure surfaced in failures list.
+    assert any(f["status"] == "cleanup_failed" for f in report["summary"]["failures"])
+    assert report["summary"]["comparable_pairs"] == 1
+
+    # Reusing a store across arms must fail and still tear down the offending store.
+    torn_down.clear()
+    provisioned.clear()
+    bad_report = await harness.run_benchmark(
+        scenario=scenario,
+        fixture_dir=FIXTURE_DIR,
+        model="fake-model",
+        repetitions=2,
+        agent=BoomAgent(),
+        memory_store_provisioner=FakeProvisioner(reuse_second=True),
+        mcp_client_factory=_make_client,
+        workspace_root=tmp_path / "ws_reuse",
+    )
+    assert len(torn_down) == 2
+    cortex_runs = [r for r in bad_report["runs"] if r["arm"] == "cortex"]
+    assert any(r["status"] == "failed" and "reused Postgres" in (r["error"] or "") for r in cortex_runs)
+
+
+@pytest.mark.asyncio
+async def test_consolidation_telemetry_incomplete_until_confirmed_including_automatic_calls(
+    tmp_path: Path,
+) -> None:
+    harness = _load_harness()
+    assert harness.StdioMcpMemoryClient.tracks_automatic_consolidation is False
+    assert harness.StdioMcpMemoryClient.consolidation_telemetry_confirmed is False
+
+    scenario = _mini_exec_scenario(FIXTURE_DIR, include_exec_checkpoint=False)
+    scenario["turns"][0]["memory_actions"]["force_consolidation"] = True
+
+    class FakeAgent:
+        async def run_turn(self, request: Any) -> Any:
+            return harness.AgentTurnResponse(
+                success=True,
+                response_text="ok",
+                input_tokens=100 if request.arm == "baseline" else 70,
+                output_tokens=10,
+                latency_ms=5.0,
+            )
+
+    # Case 1: Client reports manual usage, but does NOT track automatic calls -> explicitly incomplete.
+    class ManualOnlyClient(harness.InMemoryFakeMemoryClient):
+        tracks_automatic_consolidation = False
+        consolidation_telemetry_confirmed = False
+
+        async def force_consolidation(self, limit: int = 25, session_id: str | None = None) -> dict[str, Any]:
+            return {
+                "consolidated_count": 1,
+                "llm_usage": {"input_tokens": 12, "output_tokens": 4, "cost_usd": 0.001},
+            }
+
+    rep1 = await harness.run_benchmark(
+        scenario=scenario,
+        fixture_dir=FIXTURE_DIR,
+        model="fake-model",
+        repetitions=1,
+        agent=FakeAgent(),
+        memory_client_factory=lambda ns: ManualOnlyClient(ns),
+        workspace_root=tmp_path / "c1",
+    )
+    assert rep1["summary"]["comparable_pairs"] == 0
+    assert rep1["summary"]["input_token_reduction_pct"] is None
+    assert rep1["summary"]["consolidation_cost_complete"] is False
+    assert rep1["summary"]["consolidation_telemetry_status"] == "incomplete"
+    cortex1 = [r for r in rep1["runs"] if r["arm"] == "cortex"][0]
+    assert cortex1["consolidation"]["input_tokens"] is None
+    assert cortex1["consolidation"]["cost_usd"] is None
+    assert cortex1["consolidation"]["manual_input_tokens"] == 12
+    assert "automatic_consolidation_telemetry_unavailable" in rep1["pair_comparisons"][0]["exclusion_reasons"]
+
+    # Case 2: No manual force_consolidation call at all, but automatic calls untracked -> unconfirmed & excluded.
+    scenario_no_force = _mini_exec_scenario(FIXTURE_DIR, include_exec_checkpoint=False)
+    rep2 = await harness.run_benchmark(
+        scenario=scenario_no_force,
+        fixture_dir=FIXTURE_DIR,
+        model="fake-model",
+        repetitions=1,
+        agent=FakeAgent(),
+        memory_client_factory=lambda ns: ManualOnlyClient(ns),
+        workspace_root=tmp_path / "c2",
+    )
+    assert rep2["summary"]["comparable_pairs"] == 0
+    assert rep2["summary"]["consolidation_cost_complete"] is False
+    assert rep2["summary"]["consolidation_telemetry_status"] == "unconfirmed"
+    assert rep2["summary"]["input_token_reduction_pct"] is None
+
+    # Case 3: Confirmed telemetry with BOTH manual and automatic usage -> complete and summed!
+    class ConfirmedAutoClient(harness.InMemoryFakeMemoryClient):
+        tracks_automatic_consolidation = True
+        consolidation_telemetry_confirmed = True
+
+        async def force_consolidation(self, limit: int = 25, session_id: str | None = None) -> dict[str, Any]:
+            return {
+                "consolidated_count": 2,
+                "telemetry_confirmed": True,
+                "automatic_calls": 1,
+                "llm_usage": {"input_tokens": 5, "output_tokens": 2, "cost_usd": 0.0005},
+                "automatic_usage": {"input_tokens": 5, "output_tokens": 3, "cost_usd": 0.0005},
+            }
+
+    rep3 = await harness.run_benchmark(
+        scenario=scenario,
+        fixture_dir=FIXTURE_DIR,
+        model="fake-model",
+        repetitions=1,
+        agent=FakeAgent(),
+        memory_client_factory=lambda ns: ConfirmedAutoClient(ns),
+        workspace_root=tmp_path / "c3",
+    )
+    assert rep3["summary"]["comparable_pairs"] == 1
+    assert rep3["summary"]["consolidation_cost_complete"] is True
+    assert rep3["summary"]["consolidation_telemetry_status"] == "complete"
+    assert rep3["summary"]["hot_path_input_token_reduction_pct"] == pytest.approx(30.0)
+    assert rep3["summary"]["input_token_reduction_pct"] == pytest.approx(20.0)
+    cortex3 = [r for r in rep3["runs"] if r["arm"] == "cortex"][0]
+    assert cortex3["consolidation"]["input_tokens"] == 10
+    assert cortex3["consolidation"]["output_tokens"] == 5
+    assert cortex3["consolidation"]["cost_usd"] == pytest.approx(0.001)
+
+    # Case 4: Automatic calls occurred without usage -> explicitly incomplete.
+    class MissingAutoUsageClient(harness.InMemoryFakeMemoryClient):
+        tracks_automatic_consolidation = True
+        consolidation_telemetry_confirmed = True
+
+        async def force_consolidation(self, limit: int = 25, session_id: str | None = None) -> dict[str, Any]:
+            return {
+                "consolidated_count": 2,
+                "telemetry_confirmed": True,
+                "automatic_calls": 2,
+                "llm_usage": {"input_tokens": 5, "output_tokens": 2, "cost_usd": 0.0005},
+                "automatic_usage": None,
+            }
+
+    rep4 = await harness.run_benchmark(
+        scenario=scenario,
+        fixture_dir=FIXTURE_DIR,
+        model="fake-model",
+        repetitions=1,
+        agent=FakeAgent(),
+        memory_client_factory=lambda ns: MissingAutoUsageClient(ns),
+        workspace_root=tmp_path / "c4",
+    )
+    assert rep4["summary"]["comparable_pairs"] == 0
+    assert rep4["summary"]["consolidation_cost_complete"] is False
+    assert "missing_automatic_consolidation_tokens" in rep4["pair_comparisons"][0]["exclusion_reasons"]
+
+
+def test_cli_live_mode_fails_closed_without_docker(tmp_path: Path) -> None:
+    out_file = tmp_path / "live_fail.json"
+    env = {"PATH": "", "ANTHROPIC_API_KEY": "sk-dummy-not-used"}
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(HARNESS_PATH),
+            "--scenario",
+            str(SCENARIO_PATH),
+            "--model",
+            "dummy-model",
+            "--repetitions",
+            "1",
+            "--output",
+            str(out_file),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 2
+    assert "unavailable" in proc.stderr.lower() or "not found" in proc.stderr.lower()
+    assert not out_file.exists()

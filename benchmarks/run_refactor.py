@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -18,14 +19,653 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
+from urllib.parse import urlsplit, urlunsplit
 
 PERCENTILE_METHOD = "linear_interpolation_r7"
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SCENARIO_PATH = REPO_ROOT / "benchmarks" / "scenarios" / "refactor_50_turns.json"
 DEFAULT_FIXTURE_DIR = REPO_ROOT / "benchmarks" / "fixture"
+DEFAULT_POSTGRES_INIT_SQL = REPO_ROOT / "docker" / "postgres-init" / "01-schema.sql"
+DEFAULT_SANDBOX_IMAGE = "python:3.12-slim"
+DEFAULT_SANDBOX_TIMEOUT_SECONDS = 60.0
+DEFAULT_SANDBOX_MEMORY = "256m"
+DEFAULT_SANDBOX_CPUS = 1.0
+DEFAULT_SANDBOX_PIDS_LIMIT = 64
+DEFAULT_SANDBOX_TMPFS_SIZE = "64m"
+DEFAULT_SANDBOX_MAX_OUTPUT_BYTES = 65536
+DEFAULT_POSTGRES_IMAGE = "postgres:16-alpine"
+DEFAULT_NEO4J_IMAGE = "neo4j:5.26-community"
+DEFAULT_STORE_READINESS_TIMEOUT_SECONDS = 60.0
+SHARED_DEFAULT_PASSWORD = "cortex_secure_password"
+SHARED_DEFAULT_HOSTS = {"localhost", "127.0.0.1", "::1", "cortex-postgres", "cortex-neo4j", "neo4j"}
 VALID_EVENT_TYPES = {"tool_call", "user_prompt", "git_commit", "test_failure", "file_edit"}
 VALID_OUTCOME_STATUSES = {"SUCCESS", "FAILED", "PENDING"}
 IGNORE_PATTERNS = shutil.ignore_patterns("__pycache__", ".pytest_cache", "*.pyc", ".git", ".venv")
+
+
+class SandboxUnavailableError(RuntimeError):
+    """Raised when the required isolated container sandbox cannot be used."""
+
+
+class StoreIsolationError(RuntimeError):
+    """Raised when isolated per-arm memory stores cannot be provisioned or validated."""
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    returncode: int
+    stdout: str
+    stderr: str
+    timed_out: bool = False
+
+
+class CommandRunner(Protocol):
+    def verify_available(self) -> None: ...
+    def run(
+        self,
+        *,
+        workspace: Path,
+        command: Sequence[str],
+        timeout_seconds: float | None = None,
+    ) -> CommandResult: ...
+
+
+@dataclass(frozen=True)
+class ProvisionedStoreConfig:
+    namespace: str
+    postgres_url: str
+    neo4j_uri: str
+    neo4j_user: str
+    neo4j_password: str
+    postgres_container: str | None = None
+    neo4j_container: str | None = None
+    postgres_db: str | None = None
+    postgres_port: int | None = None
+    neo4j_port: int | None = None
+    mode: str = "ephemeral_docker"
+
+
+class MemoryStoreProvisioner(Protocol):
+    def verify_available(self) -> None: ...
+    async def provision(self, namespace: str) -> ProvisionedStoreConfig: ...
+    async def teardown(self, store: ProvisionedStoreConfig) -> None: ...
+
+
+def _truncate_output(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) <= max_bytes:
+        return text
+    truncated = encoded[:max_bytes].decode("utf-8", errors="ignore")
+    return truncated + f"\n... [truncated {len(encoded) - max_bytes} bytes]"
+
+
+def _minimal_docker_env(
+    base_env: Mapping[str, str] | None = None,
+    *,
+    extra_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Return a minimal env for invoking docker CLI without inheriting API/DB secrets."""
+    src = base_env if base_env is not None else os.environ
+    env: dict[str, str] = {"PATH": src.get("PATH", "/usr/bin:/bin")}
+    for key in (
+        "HOME",
+        "DOCKER_HOST",
+        "DOCKER_CONTEXT",
+        "DOCKER_CONFIG",
+        "DOCKER_TLS_VERIFY",
+        "DOCKER_CERT_PATH",
+    ):
+        if key in src:
+            env[key] = src[key]
+    if extra_env:
+        env.update(extra_env)
+    return env
+
+
+def _safe_identifier(value: str, max_len: int = 32) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9]+", "_", value).strip("_").lower()
+    return (cleaned or "run")[:max_len]
+
+
+def _redact_url_password(url: str) -> str:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "<invalid-url>"
+    if parts.password is None:
+        return url
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = host
+    if parts.port is not None:
+        netloc = f"{netloc}:{parts.port}"
+    if parts.username is not None:
+        netloc = f"{parts.username}:***@{netloc}"
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+def _normalize_pg_target(url: str) -> tuple[str, int, str]:
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    port = parts.port if parts.port is not None else 5432
+    db = parts.path.lstrip("/")
+    return (host, port, db)
+
+
+def _normalize_neo4j_target(uri: str) -> tuple[str, int]:
+    parts = urlsplit(uri)
+    host = (parts.hostname or "").lower()
+    port = parts.port if parts.port is not None else 7687
+    return (host, port)
+
+
+def assert_isolated_store_config(
+    store: ProvisionedStoreConfig,
+    *,
+    seen_postgres_targets: set[tuple[str, int, str]] | None = None,
+    seen_neo4j_targets: set[tuple[str, int]] | None = None,
+) -> None:
+    """Validate that a store config is non-default and unique to this run."""
+    if not store.namespace or not store.namespace.strip():
+        raise StoreIsolationError("Isolated store requires a non-empty namespace.")
+    if not store.postgres_url or not store.neo4j_uri or not store.neo4j_password:
+        raise StoreIsolationError("Isolated store requires non-empty Postgres URL, Neo4j URI, and Neo4j password.")
+
+    pg_parts = urlsplit(store.postgres_url)
+    if pg_parts.scheme not in {"postgresql", "postgres"} or not pg_parts.hostname:
+        raise StoreIsolationError(
+            f"Invalid Postgres URL for isolated store: {_redact_url_password(store.postgres_url)}"
+        )
+    pg_target = _normalize_pg_target(store.postgres_url)
+    pg_host, pg_port, pg_db = pg_target
+    if pg_parts.password == SHARED_DEFAULT_PASSWORD:
+        raise StoreIsolationError("Refusing shared default Postgres password for live benchmark arm.")
+    if pg_host in SHARED_DEFAULT_HOSTS and pg_port == 5432 and pg_db in {"", "cortex_memory"}:
+        raise StoreIsolationError(
+            f"Refusing shared default Postgres store target: {_redact_url_password(store.postgres_url)}"
+        )
+    if not pg_db:
+        raise StoreIsolationError("Isolated Postgres URL must specify an explicit database name.")
+
+    neo_parts = urlsplit(store.neo4j_uri)
+    if neo_parts.scheme not in {"bolt", "bolt+s", "bolt+ssc", "neo4j", "neo4j+s", "neo4j+ssc"} or not neo_parts.hostname:
+        raise StoreIsolationError(f"Invalid Neo4j URI for isolated store: {store.neo4j_uri}")
+    neo_target = _normalize_neo4j_target(store.neo4j_uri)
+    neo_host, neo_port = neo_target
+    if store.neo4j_password == SHARED_DEFAULT_PASSWORD:
+        raise StoreIsolationError("Refusing shared default Neo4j password for live benchmark arm.")
+    if neo_host in SHARED_DEFAULT_HOSTS and neo_port == 7687:
+        raise StoreIsolationError(f"Refusing shared default Neo4j store target: {store.neo4j_uri}")
+
+    if seen_postgres_targets is not None and pg_target in seen_postgres_targets:
+        raise StoreIsolationError(
+            f"Refusing reused Postgres store target across arms: {_redact_url_password(store.postgres_url)}"
+        )
+    if seen_neo4j_targets is not None and neo_target in seen_neo4j_targets:
+        raise StoreIsolationError(f"Refusing reused Neo4j store target across arms: {store.neo4j_uri}")
+
+
+def build_isolated_mcp_env(
+    store: ProvisionedStoreConfig,
+    *,
+    consolidation_provider: str | None = None,
+    consolidation_model: str | None = None,
+    consolidation_api_key: str | None = None,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build a minimal MCP subprocess env bound strictly to the arm's isolated stores."""
+    src = base_env if base_env is not None else os.environ
+    env: dict[str, str] = {}
+    for key in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "PYTHONPATH", "VIRTUAL_ENV"):
+        if key in src:
+            env[key] = src[key]
+    env["CORTEX_POSTGRES_URL"] = store.postgres_url
+    env["CORTEX_NEO4J_URI"] = store.neo4j_uri
+    env["CORTEX_NEO4J_USER"] = store.neo4j_user
+    env["CORTEX_NEO4J_PASSWORD"] = store.neo4j_password
+    if consolidation_provider and consolidation_provider != "disabled":
+        env["CORTEX_LLM_PROVIDER"] = consolidation_provider
+        if consolidation_model:
+            env["CORTEX_LLM_MODEL"] = consolidation_model
+        if consolidation_api_key:
+            env["CORTEX_LLM_API_KEY"] = consolidation_api_key
+    return env
+
+
+class DockerSandboxRunner:
+    """Runs untrusted fixture commands in a disposable, network-disabled Docker container."""
+
+    def __init__(
+        self,
+        *,
+        image: str = DEFAULT_SANDBOX_IMAGE,
+        docker_bin: str = "docker",
+        timeout_seconds: float = DEFAULT_SANDBOX_TIMEOUT_SECONDS,
+        memory_limit: str = DEFAULT_SANDBOX_MEMORY,
+        cpus: float = DEFAULT_SANDBOX_CPUS,
+        pids_limit: int = DEFAULT_SANDBOX_PIDS_LIMIT,
+        tmpfs_size: str = DEFAULT_SANDBOX_TMPFS_SIZE,
+        user: str = "65534:65534",
+        max_output_bytes: int = DEFAULT_SANDBOX_MAX_OUTPUT_BYTES,
+    ) -> None:
+        if timeout_seconds <= 0:
+            raise ValueError(f"timeout_seconds must be > 0, got {timeout_seconds}")
+        if pids_limit < 8:
+            raise ValueError(f"pids_limit must be >= 8, got {pids_limit}")
+        if cpus <= 0:
+            raise ValueError(f"cpus must be > 0, got {cpus}")
+        self.image = image
+        self.docker_bin = docker_bin
+        self.timeout_seconds = float(timeout_seconds)
+        self.memory_limit = memory_limit
+        self.cpus = float(cpus)
+        self.pids_limit = int(pids_limit)
+        self.tmpfs_size = tmpfs_size
+        self.user = user
+        self.max_output_bytes = int(max_output_bytes)
+
+    def _run_host(
+        self,
+        argv: Sequence[str],
+        *,
+        timeout: float,
+        env: Mapping[str, str],
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            list(argv),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=dict(env),
+            check=False,
+        )
+
+    def _force_remove(self, container_name: str, *, env: Mapping[str, str]) -> None:
+        try:
+            self._run_host([self.docker_bin, "rm", "-f", container_name], timeout=15.0, env=env)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    def verify_available(self) -> None:
+        if shutil.which(self.docker_bin) is None:
+            raise SandboxUnavailableError(
+                f"Isolated container sandbox unavailable: '{self.docker_bin}' binary not found."
+            )
+        env = _minimal_docker_env()
+        try:
+            info = self._run_host([self.docker_bin, "info", "--format", "{{.ServerVersion}}"], timeout=15.0, env=env)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise SandboxUnavailableError(f"Isolated container sandbox daemon unreachable: {exc}") from exc
+        if info.returncode != 0:
+            raise SandboxUnavailableError(
+                f"Isolated container sandbox daemon unavailable: {(info.stderr or info.stdout).strip()}"
+            )
+        try:
+            inspect = self._run_host([self.docker_bin, "image", "inspect", self.image], timeout=15.0, env=env)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise SandboxUnavailableError(f"Failed to inspect sandbox image '{self.image}': {exc}") from exc
+        if inspect.returncode != 0:
+            raise SandboxUnavailableError(
+                f"Sandbox image '{self.image}' is not available locally. Pull it explicitly before live execution."
+            )
+
+    def build_run_args(
+        self,
+        *,
+        workspace: Path,
+        command: Sequence[str],
+        container_name: str,
+    ) -> list[str]:
+        if not command:
+            raise ValueError("Sandbox command must be non-empty.")
+        ws = workspace.resolve()
+        if not ws.is_dir():
+            raise ValueError(f"Sandbox workspace directory does not exist: {ws}")
+        return [
+            self.docker_bin,
+            "run",
+            "--rm",
+            "--name",
+            container_name,
+            "--network",
+            "none",
+            "--read-only",
+            "--tmpfs",
+            f"/tmp:rw,noexec,nosuid,size={self.tmpfs_size}",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--ipc",
+            "none",
+            "--user",
+            self.user,
+            "--pids-limit",
+            str(self.pids_limit),
+            "--memory",
+            self.memory_limit,
+            "--memory-swap",
+            self.memory_limit,
+            "--cpus",
+            str(self.cpus),
+            "--label",
+            "cortex.benchmark.sandbox=true",
+            "-e",
+            "PYTHONDONTWRITEBYTECODE=1",
+            "-e",
+            "HOME=/tmp",
+            "-e",
+            "TMPDIR=/tmp",
+            "-v",
+            f"{ws}:/workspace:ro",
+            "-w",
+            "/workspace",
+            self.image,
+            *[str(c) for c in command],
+        ]
+
+    def run(
+        self,
+        *,
+        workspace: Path,
+        command: Sequence[str],
+        timeout_seconds: float | None = None,
+    ) -> CommandResult:
+        effective_timeout = self.timeout_seconds if timeout_seconds is None else float(timeout_seconds)
+        if effective_timeout <= 0:
+            raise ValueError(f"timeout_seconds must be > 0, got {effective_timeout}")
+        container_name = f"cortex-bench-exec-{uuid.uuid4().hex[:12]}"
+        argv = self.build_run_args(workspace=workspace, command=command, container_name=container_name)
+        env = _minimal_docker_env()
+        try:
+            proc = self._run_host(argv, timeout=effective_timeout, env=env)
+        except subprocess.TimeoutExpired as exc:
+            self._force_remove(container_name, env=env)
+            stdout = (
+                exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            )
+            stderr = (
+                exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            )
+            return CommandResult(
+                returncode=124,
+                stdout=_truncate_output(stdout, self.max_output_bytes),
+                stderr=_truncate_output(
+                    (stderr + f"\nSandbox execution timed out after {effective_timeout}s.").strip(),
+                    self.max_output_bytes,
+                ),
+                timed_out=True,
+            )
+        except OSError as exc:
+            self._force_remove(container_name, env=env)
+            raise SandboxUnavailableError(f"Failed to invoke container sandbox: {exc}") from exc
+
+        # Docker CLI exits 125 when the runtime itself fails (missing image, daemon error, etc.).
+        if proc.returncode == 125:
+            raise SandboxUnavailableError(
+                f"Container sandbox runtime failed (exit 125): {(proc.stderr or proc.stdout).strip()}"
+            )
+        return CommandResult(
+            returncode=proc.returncode,
+            stdout=_truncate_output(proc.stdout, self.max_output_bytes),
+            stderr=_truncate_output(proc.stderr, self.max_output_bytes),
+            timed_out=False,
+        )
+
+
+def _parse_docker_mapped_port(output: str) -> int:
+    for line in output.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        match = re.search(r":(\d+)$", line)
+        if match:
+            return int(match.group(1))
+    raise StoreIsolationError(f"Could not parse mapped container port from docker output: {output!r}")
+
+
+class DockerMemoryStoreProvisioner:
+    """Provisions disposable isolated Postgres and Neo4j containers per live Cortex arm."""
+
+    def __init__(
+        self,
+        *,
+        postgres_image: str = DEFAULT_POSTGRES_IMAGE,
+        neo4j_image: str = DEFAULT_NEO4J_IMAGE,
+        init_sql_path: Path = DEFAULT_POSTGRES_INIT_SQL,
+        docker_bin: str = "docker",
+        readiness_timeout_seconds: float = DEFAULT_STORE_READINESS_TIMEOUT_SECONDS,
+        poll_interval_seconds: float = 0.5,
+        postgres_memory: str = "512m",
+        neo4j_memory: str = "1g",
+    ) -> None:
+        self.postgres_image = postgres_image
+        self.neo4j_image = neo4j_image
+        self.init_sql_path = Path(init_sql_path)
+        self.docker_bin = docker_bin
+        self.readiness_timeout_seconds = float(readiness_timeout_seconds)
+        self.poll_interval_seconds = float(poll_interval_seconds)
+        self.postgres_memory = postgres_memory
+        self.neo4j_memory = neo4j_memory
+
+    def _run_host(
+        self,
+        argv: Sequence[str],
+        *,
+        timeout: float = 30.0,
+        env: Mapping[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            list(argv),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=dict(env) if env is not None else _minimal_docker_env(),
+            check=False,
+        )
+
+    def verify_available(self) -> None:
+        if not self.init_sql_path.is_file():
+            raise StoreIsolationError(f"Postgres schema init script not found: {self.init_sql_path}")
+        if shutil.which(self.docker_bin) is None:
+            raise StoreIsolationError(
+                f"Isolated store provisioning unavailable: '{self.docker_bin}' binary not found."
+            )
+        env = _minimal_docker_env()
+        try:
+            info = self._run_host([self.docker_bin, "info", "--format", "{{.ServerVersion}}"], timeout=15.0, env=env)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise StoreIsolationError(f"Docker daemon unreachable for isolated store provisioning: {exc}") from exc
+        if info.returncode != 0:
+            raise StoreIsolationError(
+                f"Docker daemon unavailable for isolated store provisioning: {(info.stderr or info.stdout).strip()}"
+            )
+        for label, img in (("Postgres", self.postgres_image), ("Neo4j", self.neo4j_image)):
+            try:
+                insp = self._run_host([self.docker_bin, "image", "inspect", img], timeout=15.0, env=env)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise StoreIsolationError(f"Failed to inspect {label} image '{img}': {exc}") from exc
+            if insp.returncode != 0:
+                raise StoreIsolationError(
+                    f"Required {label} image '{img}' is not available locally. Pull it explicitly before live execution."
+                )
+
+    def _remove_container(self, name: str | None) -> str | None:
+        if not name:
+            return None
+        try:
+            proc = self._run_host([self.docker_bin, "rm", "-f", name], timeout=20.0, env=_minimal_docker_env())
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return f"failed to remove {name}: {exc}"
+        if proc.returncode != 0:
+            stderr = (proc.stderr or proc.stdout).strip()
+            if "no such container" in stderr.lower():
+                return None
+            return f"failed to remove {name} (exit {proc.returncode}): {stderr}"
+        return None
+
+    async def _wait_for_postgres(self, container: str, db_name: str) -> None:
+        deadline = time.monotonic() + self.readiness_timeout_seconds
+        while time.monotonic() < deadline:
+            proc = await asyncio.to_thread(
+                self._run_host,
+                [self.docker_bin, "exec", container, "pg_isready", "-U", "cortex", "-d", db_name],
+                timeout=10.0,
+            )
+            if proc.returncode == 0:
+                return
+            await asyncio.sleep(self.poll_interval_seconds)
+        raise StoreIsolationError(
+            f"Disposable Postgres container '{container}' did not become ready within {self.readiness_timeout_seconds}s."
+        )
+
+    async def _wait_for_neo4j(self, container: str) -> None:
+        deadline = time.monotonic() + self.readiness_timeout_seconds
+        # Read password inside the container from NEO4J_AUTH so it never appears in host argv.
+        probe_cmd = (
+            'cypher-shell -u neo4j -p "${NEO4J_AUTH#*/}" "RETURN 1"'
+        )
+        while time.monotonic() < deadline:
+            proc = await asyncio.to_thread(
+                self._run_host,
+                [self.docker_bin, "exec", container, "sh", "-c", probe_cmd],
+                timeout=15.0,
+            )
+            if proc.returncode == 0:
+                return
+            await asyncio.sleep(self.poll_interval_seconds)
+        raise StoreIsolationError(
+            f"Disposable Neo4j container '{container}' did not become ready within {self.readiness_timeout_seconds}s."
+        )
+
+    async def provision(self, namespace: str) -> ProvisionedStoreConfig:
+        if not namespace or not namespace.strip():
+            raise StoreIsolationError("Cannot provision isolated stores without a non-empty namespace.")
+        if not self.init_sql_path.is_file():
+            raise StoreIsolationError(f"Postgres schema init script not found: {self.init_sql_path}")
+
+        safe_ns = _safe_identifier(namespace, max_len=24)
+        uid = uuid.uuid4().hex[:8]
+        pg_name = f"cortex-bench-pg-{safe_ns}-{uid}"
+        neo_name = f"cortex-bench-neo4j-{safe_ns}-{uid}"
+        pg_db = f"cortex_{safe_ns}_{uid}"[:63]
+        pg_password = secrets.token_urlsafe(18)
+        neo_password = secrets.token_urlsafe(18)
+
+        started_pg = False
+        started_neo = False
+        try:
+            pg_env = _minimal_docker_env(extra_env={"POSTGRES_PASSWORD": pg_password})
+            pg_args = [
+                self.docker_bin,
+                "run",
+                "-d",
+                "--rm",
+                "--name",
+                pg_name,
+                "--memory",
+                self.postgres_memory,
+                "--label",
+                "cortex.benchmark.ephemeral=true",
+                "--label",
+                f"cortex.benchmark.namespace={namespace}",
+                "-p",
+                "127.0.0.1::5432",
+                "-e",
+                "POSTGRES_USER=cortex",
+                "-e",
+                f"POSTGRES_DB={pg_db}",
+                "-e",
+                "POSTGRES_PASSWORD",
+                "-v",
+                f"{self.init_sql_path.resolve()}:/docker-entrypoint-initdb.d/01-schema.sql:ro",
+                self.postgres_image,
+            ]
+            pg_run = await asyncio.to_thread(self._run_host, pg_args, timeout=30.0, env=pg_env)
+            if pg_run.returncode != 0:
+                raise StoreIsolationError(
+                    f"Failed to start disposable Postgres container: {(pg_run.stderr or pg_run.stdout).strip()}"
+                )
+            started_pg = True
+
+            neo_env = _minimal_docker_env(extra_env={"NEO4J_AUTH": f"neo4j/{neo_password}"})
+            neo_args = [
+                self.docker_bin,
+                "run",
+                "-d",
+                "--rm",
+                "--name",
+                neo_name,
+                "--memory",
+                self.neo4j_memory,
+                "--label",
+                "cortex.benchmark.ephemeral=true",
+                "--label",
+                f"cortex.benchmark.namespace={namespace}",
+                "-p",
+                "127.0.0.1::7687",
+                "-e",
+                "NEO4J_AUTH",
+                self.neo4j_image,
+            ]
+            neo_run = await asyncio.to_thread(self._run_host, neo_args, timeout=30.0, env=neo_env)
+            if neo_run.returncode != 0:
+                raise StoreIsolationError(
+                    f"Failed to start disposable Neo4j container: {(neo_run.stderr or neo_run.stdout).strip()}"
+                )
+            started_neo = True
+
+            await self._wait_for_postgres(pg_name, pg_db)
+            await self._wait_for_neo4j(neo_name)
+
+            pg_port_proc = await asyncio.to_thread(
+                self._run_host, [self.docker_bin, "port", pg_name, "5432/tcp"], timeout=10.0
+            )
+            if pg_port_proc.returncode != 0:
+                raise StoreIsolationError(
+                    f"Failed to inspect Postgres port for '{pg_name}': {(pg_port_proc.stderr or pg_port_proc.stdout).strip()}"
+                )
+            neo_port_proc = await asyncio.to_thread(
+                self._run_host, [self.docker_bin, "port", neo_name, "7687/tcp"], timeout=10.0
+            )
+            if neo_port_proc.returncode != 0:
+                raise StoreIsolationError(
+                    f"Failed to inspect Neo4j port for '{neo_name}': {(neo_port_proc.stderr or neo_port_proc.stdout).strip()}"
+                )
+
+            pg_port = _parse_docker_mapped_port(pg_port_proc.stdout)
+            neo_port = _parse_docker_mapped_port(neo_port_proc.stdout)
+            store = ProvisionedStoreConfig(
+                namespace=namespace,
+                postgres_url=f"postgresql://cortex:{pg_password}@127.0.0.1:{pg_port}/{pg_db}",
+                neo4j_uri=f"bolt://127.0.0.1:{neo_port}",
+                neo4j_user="neo4j",
+                neo4j_password=neo_password,
+                postgres_container=pg_name,
+                neo4j_container=neo_name,
+                postgres_db=pg_db,
+                postgres_port=pg_port,
+                neo4j_port=neo_port,
+                mode="ephemeral_docker",
+            )
+            assert_isolated_store_config(store)
+            return store
+        except Exception:
+            if started_pg:
+                await asyncio.to_thread(self._remove_container, pg_name)
+            if started_neo:
+                await asyncio.to_thread(self._remove_container, neo_name)
+            raise
+
+    async def teardown(self, store: ProvisionedStoreConfig) -> None:
+        errors: list[str] = []
+        for container in (store.postgres_container, store.neo4j_container):
+            err = await asyncio.to_thread(self._remove_container, container)
+            if err:
+                errors.append(err)
+        if errors:
+            raise StoreIsolationError("Store cleanup failed: " + "; ".join(errors))
 
 REPO_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
@@ -107,7 +747,14 @@ def _resolve_workspace_path(workspace: Path, relative_path: str) -> Path:
     return candidate
 
 
-def execute_repo_tool(workspace: Path, tool_name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+def execute_repo_tool(
+    workspace: Path,
+    tool_name: str,
+    arguments: Mapping[str, Any],
+    *,
+    command_runner: CommandRunner | None = None,
+    timeout_seconds: float | None = None,
+) -> dict[str, Any]:
     """Execute one of the shared, workspace-sandboxed repo tools."""
     if tool_name == "list_files":
         subdir = str(arguments.get("subdir", "."))
@@ -170,19 +817,21 @@ def execute_repo_tool(workspace: Path, tool_name: str, arguments: Mapping[str, A
         return {"ok": True, "matches": matches[:100]}
 
     if tool_name == "run_tests":
-        proc = subprocess.run(
-            [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"],
-            cwd=workspace,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
+        if command_runner is None:
+            raise SandboxUnavailableError(
+                "run_tests requires an isolated container command_runner; host execution is disabled."
+            )
+        res = command_runner.run(
+            workspace=workspace,
+            command=["python3", "-m", "unittest", "discover", "-s", "tests", "-v"],
+            timeout_seconds=timeout_seconds,
         )
         return {
-            "ok": proc.returncode == 0,
-            "returncode": proc.returncode,
-            "stdout": proc.stdout,
-            "stderr": proc.stderr,
+            "ok": res.returncode == 0 and not res.timed_out,
+            "returncode": res.returncode,
+            "timed_out": res.timed_out,
+            "stdout": res.stdout,
+            "stderr": res.stderr,
         }
 
     return {"ok": False, "error": f"Unknown repo tool: {tool_name}"}
@@ -262,6 +911,9 @@ class MemoryClient(Protocol):
 
 class InMemoryFakeMemoryClient:
     """Deterministic local fake implementing the CortexMemory MCP tool contracts."""
+
+    tracks_automatic_consolidation: bool = True
+    consolidation_telemetry_confirmed: bool = True
 
     def __init__(self, namespace: str) -> None:
         self.namespace = namespace
@@ -391,11 +1043,24 @@ class InMemoryFakeMemoryClient:
             "consolidated_count": count,
             "events_consolidated": count,
             "graph_mutations": {"added": 0, "updated": 0, "invalidated": 0, "noop": count},
+            "telemetry_confirmed": True,
+            "automatic_calls": 0,
+            "llm_usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "cache_creation_input_tokens": 0,
+                "cost_usd": 0.0,
+            },
         }
 
 
 class StdioMcpMemoryClient:
     """MCP stdio client compatible with both pre- and post-Tasks-12/14 server schemas."""
+
+    # Real MCP servers do not yet expose confirmed LLM usage telemetry for manual or automatic listener calls.
+    tracks_automatic_consolidation: bool = False
+    consolidation_telemetry_confirmed: bool = False
 
     def __init__(self, command: str, args: Sequence[str], env: Mapping[str, str] | None = None) -> None:
         self.command = command
@@ -532,8 +1197,19 @@ class StdioMcpMemoryClient:
 class AnthropicAgentAdapter:
     """Live Anthropic Messages API adapter (used only when explicitly invoked via CLI)."""
 
-    def __init__(self, api_key: str, max_tool_rounds: int = 8) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        command_runner: CommandRunner,
+        max_tool_rounds: int = 8,
+    ) -> None:
+        if command_runner is None:
+            raise SandboxUnavailableError(
+                "AnthropicAgentAdapter requires an isolated container command_runner."
+            )
         self.api_key = api_key
+        self.command_runner = command_runner
         self.max_tool_rounds = max_tool_rounds
 
     async def run_turn(self, request: AgentTurnRequest) -> AgentTurnResponse:
@@ -613,7 +1289,12 @@ class AnthropicAgentAdapter:
                 tool_results: list[dict[str, Any]] = []
                 ws = Path(request.workspace_path)
                 for tu in tool_uses:
-                    res = execute_repo_tool(ws, tu.name, dict(tu.input or {}))
+                    res = execute_repo_tool(
+                        ws,
+                        tu.name,
+                        dict(tu.input or {}),
+                        command_runner=self.command_runner,
+                    )
                     tool_calls_log.append({"name": tu.name, "ok": res.get("ok", False)})
                     tool_results.append(
                         {
@@ -654,8 +1335,19 @@ class AnthropicAgentAdapter:
 class OpenAIAgentAdapter:
     """Live OpenAI Chat Completions adapter (used only when explicitly invoked via CLI)."""
 
-    def __init__(self, api_key: str, max_tool_rounds: int = 8) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        command_runner: CommandRunner,
+        max_tool_rounds: int = 8,
+    ) -> None:
+        if command_runner is None:
+            raise SandboxUnavailableError(
+                "OpenAIAgentAdapter requires an isolated container command_runner."
+            )
         self.api_key = api_key
+        self.command_runner = command_runner
         self.max_tool_rounds = max_tool_rounds
 
     async def run_turn(self, request: AgentTurnRequest) -> AgentTurnResponse:
@@ -723,7 +1415,12 @@ class OpenAIAgentAdapter:
                 ws = Path(request.workspace_path)
                 for tc in tcs:
                     args = json.loads(tc.function.arguments or "{}")
-                    res = execute_repo_tool(ws, tc.function.name, args)
+                    res = execute_repo_tool(
+                        ws,
+                        tc.function.name,
+                        args,
+                        command_runner=self.command_runner,
+                    )
                     tool_calls_log.append({"name": tc.function.name, "ok": res.get("ok", False)})
                     messages.append(
                         {
@@ -849,13 +1546,15 @@ def build_definitions(cache_accounting_mode: str = "inclusive") -> dict[str, str
         "cache_accounting_mode": cache_accounting_mode,
         "input_tokens": cache_desc,
         "output_tokens": "Provider-reported completion/output tokens for the turn.",
-        "consolidation_tokens": "Background reflection model usage recorded separately and included in CortexMemory total cost and total input token comparisons.",
+        "consolidation_tokens": "Background reflection model usage (manual and automatic calls) recorded separately; marked incomplete/unconfirmed and excluded from total comparisons until confirmed telemetry exists for both manual and automatic calls.",
+        "sandbox_execution": "All agent run_tests calls and command_exit_zero checkpoints execute inside a disposable Docker container with --network none, --read-only, fixture-only :ro mount, no inherited secrets, bounded resources, and timeout; fails closed if unavailable.",
+        "store_isolation": "Each live CortexMemory arm provisions disposable isolated Postgres and Neo4j containers with ephemeral credentials, refuses shared defaults, and guarantees failure-safe cleanup.",
         "ttft_ms": "Monotonic wall-clock milliseconds from request dispatch to first streamed token; null when non-streaming or unobserved.",
         "latency_ms": "Monotonic wall-clock milliseconds from turn dispatch to turn completion including in-turn repo tool calls; identical boundary for both arms.",
         "event_ingestion_latency_ms": "Monotonic wall-clock milliseconds for cortex_record_event MCP call on the CortexMemory arm.",
         "memory_query_latency_ms": "Monotonic wall-clock milliseconds for cortex_query_memory MCP call on the CortexMemory arm.",
         "cold_start": "True for the first run of each arm (unwarmed caches and fresh memory namespace); also noted per turn 1.",
-        "paired_exclusion_policy": "A pair is excluded (comparable=false) when either arm is missing, failed, incomplete, has failed turns, lacks input_tokens, or ran consolidation without token counts.",
+        "paired_exclusion_policy": "A pair is excluded (comparable=false) when either arm is missing, failed, incomplete, has failed turns, lacks input_tokens, has asymmetric cache reporting (additive mode), or has incomplete/unconfirmed consolidation telemetry (including automatic calls).",
     }
 
 
@@ -901,6 +1600,9 @@ def evaluate_checkpoint(
     workspace: Path,
     response_text: str,
     memory_events: Sequence[Mapping[str, Any]],
+    *,
+    command_runner: CommandRunner | None = None,
+    timeout_seconds: float | None = None,
 ) -> dict[str, Any]:
     cp_id = str(checkpoint["id"])
     category = str(checkpoint.get("category", "unknown"))
@@ -971,22 +1673,28 @@ def evaluate_checkpoint(
                 "passed": False,
                 "reason": "Verifier command is empty.",
             }
-        if cmd[0] == "python3":
-            cmd[0] = sys.executable
-        proc = subprocess.run(
-            cmd,
-            cwd=workspace,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
+        if command_runner is None:
+            raise SandboxUnavailableError(
+                f"Executable checkpoint '{cp_id}' requires an isolated container command_runner; "
+                "host execution is disabled."
+            )
+        res = command_runner.run(
+            workspace=workspace,
+            command=cmd,
+            timeout_seconds=timeout_seconds,
         )
-        passed = proc.returncode == 0
+        if res.timed_out:
+            return {
+                "checkpoint_id": cp_id,
+                "category": category,
+                "passed": False,
+                "reason": f"timed_out (exit_code={res.returncode})",
+            }
         return {
             "checkpoint_id": cp_id,
             "category": category,
-            "passed": passed,
-            "reason": f"exit_code={proc.returncode}",
+            "passed": res.returncode == 0,
+            "reason": f"exit_code={res.returncode}",
         }
 
     if vtype == "response_contains":
@@ -1058,19 +1766,38 @@ def empty_consolidation_usage(
     *,
     model: str | None = None,
     provider: str | None = None,
+    telemetry_status: str = "unconfirmed",
+    telemetry_source: str | None = None,
+    automatic_calls_tracked: bool = False,
+    automatic_calls: int | None = None,
+    incomplete_reasons: Sequence[str] | None = None,
 ) -> dict[str, Any]:
+    if telemetry_status not in {"complete", "incomplete", "unconfirmed", "not_applicable"}:
+        raise ValueError(f"Unsupported consolidation telemetry_status: {telemetry_status}")
+    known_zero = telemetry_status in {"complete", "not_applicable"}
+    reasons = list(incomplete_reasons or [])
     return {
         "model": model,
         "provider": provider,
-        "input_tokens": 0,
-        "output_tokens": 0,
-        "cache_read_input_tokens": 0,
-        "cache_creation_input_tokens": 0,
+        "telemetry_status": telemetry_status,
+        "telemetry_source": telemetry_source,
+        "automatic_calls_tracked": bool(automatic_calls_tracked),
+        "automatic_calls": automatic_calls,
+        "manual_calls": 0,
+        "input_tokens": 0 if known_zero else None,
+        "output_tokens": 0 if known_zero else None,
+        "cache_read_input_tokens": 0 if known_zero else None,
+        "cache_creation_input_tokens": 0 if known_zero else None,
+        "manual_input_tokens": 0 if known_zero else None,
+        "manual_output_tokens": 0 if known_zero else None,
+        "automatic_input_tokens": 0 if known_zero else None,
+        "automatic_output_tokens": 0 if known_zero else None,
         "events_consolidated": 0,
         "graph_mutations": {"added": 0, "updated": 0, "invalidated": 0, "noop": 0},
         "calls": 0,
         "latency_ms": 0.0,
-        "cost_usd": 0.0 if model is None else None,
+        "cost_usd": 0.0 if known_zero else None,
+        "incomplete_reasons": reasons,
     }
 
 
@@ -1088,10 +1815,20 @@ def make_arm_run(
     turns: list[dict[str, Any]],
     error: str | None = None,
     consolidation: dict[str, Any] | None = None,
+    store_isolation: dict[str, Any] | None = None,
+    cleanup_error: str | None = None,
     started_at: str | None = None,
     finished_at: str | None = None,
     wall_clock_seconds: float | None = None,
 ) -> dict[str, Any]:
+    default_consol = (
+        empty_consolidation_usage(telemetry_status="not_applicable", automatic_calls_tracked=True, automatic_calls=0)
+        if arm == "baseline"
+        else empty_consolidation_usage(
+            telemetry_status="unconfirmed",
+            incomplete_reasons=["consolidation_telemetry_unconfirmed"],
+        )
+    )
     return {
         "arm": arm,
         "pair_id": pair_id,
@@ -1103,8 +1840,10 @@ def make_arm_run(
         "cold_start": cold_start,
         "status": status,
         "error": error,
+        "cleanup_error": cleanup_error,
+        "store_isolation": dict(store_isolation) if store_isolation is not None else None,
         "turns": list(turns),
-        "consolidation": dict(consolidation) if consolidation is not None else empty_consolidation_usage(),
+        "consolidation": dict(consolidation) if consolidation is not None else default_consol,
         "started_at": started_at or _utc_now_iso(),
         "finished_at": finished_at or _utc_now_iso(),
         "wall_clock_seconds": wall_clock_seconds,
@@ -1192,6 +1931,16 @@ def summarize_runs(
                     "turn": None,
                 }
             )
+        if run.get("cleanup_error"):
+            failures.append(
+                {
+                    "pair_id": pid,
+                    "arm": arm,
+                    "status": "cleanup_failed",
+                    "error": str(run.get("cleanup_error")),
+                    "turn": None,
+                }
+            )
         for turn in run.get("turns", []):
             if not turn.get("success", False):
                 failures.append(
@@ -1267,9 +2016,32 @@ def summarize_runs(
             if any(_turn_effective_input_tokens(t, cache_accounting_mode) is None for t in c_turns):
                 reasons.append("cortex_missing_input_tokens")
             consol = cortex.get("consolidation") or {}
-            consol_ran_with_model = bool(consol.get("calls", 0) > 0 and consol.get("model"))
-            if consol_ran_with_model and consol.get("input_tokens") is None:
-                reasons.append("missing_consolidation_tokens")
+            t_status = consol.get("telemetry_status")
+            auto_tracked = consol.get("automatic_calls_tracked")
+            incomplete_reasons = [str(r) for r in (consol.get("incomplete_reasons") or [])]
+            if t_status in {"incomplete", "unconfirmed"}:
+                reasons.append("consolidation_telemetry_incomplete")
+                for ir in incomplete_reasons:
+                    if ir not in reasons:
+                        reasons.append(ir)
+                if auto_tracked is False and "automatic_consolidation_telemetry_unavailable" not in reasons:
+                    reasons.append("automatic_consolidation_telemetry_unavailable")
+                if consol.get("input_tokens") is None and "missing_consolidation_tokens" not in reasons:
+                    reasons.append("missing_consolidation_tokens")
+            elif t_status == "complete":
+                if consol.get("input_tokens") is None or consol.get("output_tokens") is None:
+                    reasons.append("missing_consolidation_tokens")
+                if auto_tracked is False:
+                    reasons.append("automatic_consolidation_telemetry_unavailable")
+            elif t_status is None:
+                # Backward-compatible check for manually constructed consolidation dicts.
+                if auto_tracked is False:
+                    reasons.append("automatic_consolidation_telemetry_unavailable")
+                consol_ran_with_model = bool(consol.get("calls", 0) > 0 and consol.get("model"))
+                if consol_ran_with_model and consol.get("input_tokens") is None:
+                    reasons.append("missing_consolidation_tokens")
+            elif t_status != "not_applicable":
+                reasons.append("consolidation_telemetry_incomplete")
 
         if baseline is not None and cortex is not None and cache_accounting_mode == "additive":
             b_has_cache = any(t.get("cache_read_input_tokens") is not None for t in baseline.get("turns", []))
@@ -1278,10 +2050,37 @@ def summarize_runs(
                 reasons.append("asymmetric_cache_accounting")
 
         comparable = len(reasons) == 0
+        cortex_consol = (cortex.get("consolidation") or {}) if cortex is not None else {}
+        pair_consol_status = cortex_consol.get("telemetry_status")
+        if pair_consol_status is None:
+            if cortex is None:
+                pair_consol_status = "missing"
+            elif cortex_consol.get("automatic_calls_tracked") is False or (
+                cortex_consol.get("calls", 0) > 0
+                and cortex_consol.get("model")
+                and cortex_consol.get("input_tokens") is None
+            ):
+                pair_consol_status = "incomplete"
+            else:
+                pair_consol_status = "complete"
+        pair_consol_complete = (
+            pair_consol_status == "complete"
+            and cortex is not None
+            and not any(
+                r in reasons
+                for r in (
+                    "consolidation_telemetry_incomplete",
+                    "missing_consolidation_tokens",
+                    "automatic_consolidation_telemetry_unavailable",
+                )
+            )
+        )
         entry: dict[str, Any] = {
             "pair_id": pid,
             "comparable": comparable,
             "exclusion_reasons": reasons,
+            "consolidation_telemetry_status": pair_consol_status,
+            "consolidation_cost_complete": pair_consol_complete,
             "baseline_input_tokens": None,
             "cortex_hot_path_input_tokens": None,
             "cortex_consolidation_input_tokens": None,
@@ -1390,6 +2189,42 @@ def summarize_runs(
         consol_out_list = [(r.get("consolidation") or {}).get("output_tokens") for r in arm_runs]
         consol_events = sum(int((r.get("consolidation") or {}).get("events_consolidated") or 0) for r in arm_runs)
         consol_calls = sum(int((r.get("consolidation") or {}).get("calls") or 0) for r in arm_runs)
+        consol_incomplete_reasons: list[str] = []
+        consol_statuses: set[str] = set()
+        for r in arm_runs:
+            c = r.get("consolidation") or {}
+            st = c.get("telemetry_status")
+            if st is None:
+                if arm_name == "baseline":
+                    st = "not_applicable"
+                elif c.get("automatic_calls_tracked") is False or (
+                    c.get("calls", 0) > 0 and c.get("model") and c.get("input_tokens") is None
+                ):
+                    st = "incomplete"
+                else:
+                    st = "complete"
+            consol_statuses.add(str(st))
+            for ir in c.get("incomplete_reasons") or []:
+                if str(ir) not in consol_incomplete_reasons:
+                    consol_incomplete_reasons.append(str(ir))
+            if st in {"incomplete", "unconfirmed"} and c.get("automatic_calls_tracked") is False:
+                if "automatic_consolidation_telemetry_unavailable" not in consol_incomplete_reasons:
+                    consol_incomplete_reasons.append("automatic_consolidation_telemetry_unavailable")
+        if arm_name == "baseline":
+            arm_consol_status = "not_applicable"
+            arm_consol_complete = True
+        elif not arm_runs:
+            arm_consol_status = "unconfirmed"
+            arm_consol_complete = False
+        elif consol_statuses <= {"complete", "not_applicable"} and not consol_incomplete_reasons:
+            arm_consol_status = "complete"
+            arm_consol_complete = True
+        elif "incomplete" in consol_statuses:
+            arm_consol_status = "incomplete"
+            arm_consol_complete = False
+        else:
+            arm_consol_status = "unconfirmed"
+            arm_consol_complete = False
 
         arms_summary[arm_name] = {
             "runs_total": len(arm_runs),
@@ -1402,8 +2237,15 @@ def summarize_runs(
             "output_tokens": _sum_optional([t.get("output_tokens") for t in all_turns]),
             "cache_read_input_tokens": _sum_optional([t.get("cache_read_input_tokens") for t in all_turns]),
             "cache_creation_input_tokens": _sum_optional([t.get("cache_creation_input_tokens") for t in all_turns]),
-            "consolidation_input_tokens": _sum_optional(consol_in_list) if arm_runs else 0,
-            "consolidation_output_tokens": _sum_optional(consol_out_list) if arm_runs else 0,
+            "consolidation_telemetry_status": arm_consol_status,
+            "consolidation_cost_complete": arm_consol_complete,
+            "consolidation_incomplete_reasons": consol_incomplete_reasons,
+            "consolidation_input_tokens": (
+                _sum_optional(consol_in_list) if arm_runs and arm_consol_complete else None
+            ),
+            "consolidation_output_tokens": (
+                _sum_optional(consol_out_list) if arm_runs and arm_consol_complete else None
+            ),
             "consolidation_events": consol_events,
             "consolidation_calls": consol_calls,
             "latency_ms": _latency_summary([t.get("latency_ms") for t in all_turns]),
@@ -1438,6 +2280,8 @@ def summarize_runs(
         "comparable_pairs": comparable_count,
         "excluded_pairs": excluded_count,
         "percentile_method": PERCENTILE_METHOD,
+        "consolidation_telemetry_status": arms_summary["cortex"]["consolidation_telemetry_status"],
+        "consolidation_cost_complete": arms_summary["cortex"]["consolidation_cost_complete"],
         "hot_path_input_token_reduction_pct": pooled_hot_pct,
         "input_token_reduction_pct": pooled_total_pct,
         "mean_pair_hot_path_reduction_pct": (
@@ -1496,6 +2340,11 @@ async def _run_single_arm(
     agent: AgentAdapter,
     model: str,
     memory_client_factory: Callable[[str], MemoryClient] | None,
+    memory_store_provisioner: MemoryStoreProvisioner | None,
+    mcp_client_factory: Callable[[ProvisionedStoreConfig], MemoryClient] | None,
+    command_runner: CommandRunner | None,
+    seen_postgres_targets: set[tuple[str, int, str]],
+    seen_neo4j_targets: set[tuple[str, int]],
     cold_start: bool,
     working_window_turns: int,
     memory_max_tokens: int,
@@ -1518,28 +2367,121 @@ async def _run_single_arm(
     for cp in scenario.get("checkpoints", []):
         checkpoints_by_turn.setdefault(int(cp["turn"]), []).append(cp)
 
-    memory_client: MemoryClient | None = None
-    if arm == "cortex":
-        if memory_client_factory is None:
-            raise ValueError("CortexMemory arm requires a memory_client_factory")
-        memory_client = memory_client_factory(memory_namespace)
+    if arm == "cortex" and memory_store_provisioner is None and memory_client_factory is None:
+        raise ValueError("CortexMemory arm requires a memory_store_provisioner or memory_client_factory")
 
     started_iso = _utc_now_iso()
     wall_start = time.perf_counter()
     turn_records: list[dict[str, Any]] = []
     history: list[dict[str, str]] = []
     memory_events_log: list[dict[str, Any]] = []
-    consolidation = empty_consolidation_usage(
-        model=consolidation_model if arm == "cortex" else None,
-        provider=consolidation_provider if arm == "cortex" else None,
-    )
+    provisioned_store: ProvisionedStoreConfig | None = None
+    memory_client: MemoryClient | None = None
+    store_isolation: dict[str, Any] | None = None
+    cleanup_error: str | None = None
     status = "completed"
     run_error: str | None = None
 
+    if arm == "baseline":
+        consolidation = empty_consolidation_usage(
+            telemetry_status="not_applicable",
+            telemetry_source="not_applicable",
+            automatic_calls_tracked=True,
+            automatic_calls=0,
+        )
+    else:
+        consolidation = empty_consolidation_usage(
+            model=consolidation_model,
+            provider=consolidation_provider,
+            telemetry_status="unconfirmed",
+            telemetry_source="unconfirmed",
+            automatic_calls_tracked=False,
+            automatic_calls=None,
+            incomplete_reasons=["automatic_consolidation_telemetry_unavailable"],
+        )
+
+    def _mark_consolidation_incomplete(reason: str) -> None:
+        consolidation["telemetry_status"] = "incomplete"
+        if reason not in consolidation["incomplete_reasons"]:
+            consolidation["incomplete_reasons"].append(reason)
+        consolidation["input_tokens"] = None
+        consolidation["output_tokens"] = None
+        consolidation["cache_read_input_tokens"] = None
+        consolidation["cache_creation_input_tokens"] = None
+        consolidation["cost_usd"] = None
+
     effective_max_tokens = min(memory_max_tokens, context_budget_ceiling)
+    client_tracks_auto = False
 
     try:
-        if memory_client is not None:
+        if arm == "cortex":
+            if memory_store_provisioner is not None:
+                provisioned_store = await memory_store_provisioner.provision(memory_namespace)
+                assert_isolated_store_config(
+                    provisioned_store,
+                    seen_postgres_targets=seen_postgres_targets,
+                    seen_neo4j_targets=seen_neo4j_targets,
+                )
+                seen_postgres_targets.add(_normalize_pg_target(provisioned_store.postgres_url))
+                seen_neo4j_targets.add(_normalize_neo4j_target(provisioned_store.neo4j_uri))
+                store_isolation = {
+                    "mode": provisioned_store.mode,
+                    "isolated": True,
+                    "namespace": provisioned_store.namespace,
+                    "postgres_container": provisioned_store.postgres_container,
+                    "neo4j_container": provisioned_store.neo4j_container,
+                    "postgres_db": provisioned_store.postgres_db,
+                    "postgres_port": provisioned_store.postgres_port,
+                    "neo4j_port": provisioned_store.neo4j_port,
+                    "cleanup_succeeded": None,
+                }
+                if mcp_client_factory is not None:
+                    memory_client = mcp_client_factory(provisioned_store)
+                else:
+                    mcp_env = build_isolated_mcp_env(
+                        provisioned_store,
+                        consolidation_provider=consolidation_provider,
+                        consolidation_model=consolidation_model,
+                    )
+                    memory_client = StdioMcpMemoryClient(sys.executable, ["-m", "cortex.mcp.server"], env=mcp_env)
+            else:
+                assert memory_client_factory is not None
+                memory_client = memory_client_factory(memory_namespace)
+                store_isolation = {
+                    "mode": "injected_factory",
+                    "isolated": None,
+                    "namespace": memory_namespace,
+                    "cleanup_succeeded": None,
+                }
+
+            client_tracks_auto = bool(getattr(memory_client, "tracks_automatic_consolidation", False))
+            client_telemetry_confirmed = bool(getattr(memory_client, "consolidation_telemetry_confirmed", False))
+            if client_tracks_auto and client_telemetry_confirmed:
+                consolidation = empty_consolidation_usage(
+                    model=consolidation_model,
+                    provider=consolidation_provider,
+                    telemetry_status="complete",
+                    telemetry_source="client_confirmed",
+                    automatic_calls_tracked=True,
+                    automatic_calls=0,
+                    incomplete_reasons=[],
+                )
+            else:
+                reasons: list[str] = []
+                if not client_tracks_auto:
+                    reasons.append("automatic_consolidation_telemetry_unavailable")
+                if not client_telemetry_confirmed:
+                    reasons.append("consolidation_telemetry_unconfirmed")
+                consolidation = empty_consolidation_usage(
+                    model=consolidation_model,
+                    provider=consolidation_provider,
+                    telemetry_status="unconfirmed",
+                    telemetry_source="unconfirmed",
+                    automatic_calls_tracked=client_tracks_auto,
+                    automatic_calls=0 if client_tracks_auto else None,
+                    incomplete_reasons=reasons,
+                )
+
             await memory_client.connect()
 
         for turn_spec in turns_spec:
@@ -1645,6 +2587,7 @@ async def _run_single_arm(
                     c_res = await memory_client.force_consolidation(limit=25, session_id=session_id)
                     c_ms = (time.perf_counter() - c_start) * 1000.0
                     consolidation["calls"] = int(consolidation["calls"]) + 1
+                    consolidation["manual_calls"] = int(consolidation["manual_calls"]) + 1
                     consolidation["latency_ms"] = float(consolidation["latency_ms"] or 0.0) + c_ms
                     ev_count = int(
                         c_res.get("events_consolidated", c_res.get("consolidated_count", 0)) or 0
@@ -1653,27 +2596,81 @@ async def _run_single_arm(
                     muts = c_res.get("graph_mutations") or {}
                     for k in ("added", "updated", "invalidated", "noop"):
                         consolidation["graph_mutations"][k] += int(muts.get(k, 0) or 0)
+
                     usage = c_res.get("llm_usage") or c_res.get("usage")
-                    if isinstance(usage, Mapping):
+                    has_manual_usage = (
+                        isinstance(usage, Mapping)
+                        and usage.get("input_tokens") is not None
+                        and usage.get("output_tokens") is not None
+                    )
+                    if has_manual_usage:
+                        assert isinstance(usage, Mapping)
+                        consolidation["manual_input_tokens"] = int(
+                            consolidation["manual_input_tokens"] or 0
+                        ) + int(usage["input_tokens"])
+                        consolidation["manual_output_tokens"] = int(
+                            consolidation["manual_output_tokens"] or 0
+                        ) + int(usage["output_tokens"])
+                    else:
+                        _mark_consolidation_incomplete("missing_consolidation_tokens")
+
+                    auto_calls_reported = c_res.get("automatic_calls")
+                    auto_usage = c_res.get("automatic_usage")
+                    if auto_calls_reported is not None:
+                        consolidation["automatic_calls"] = int(auto_calls_reported)
+                        if int(auto_calls_reported) > 0:
+                            has_auto_usage = (
+                                isinstance(auto_usage, Mapping)
+                                and auto_usage.get("input_tokens") is not None
+                                and auto_usage.get("output_tokens") is not None
+                            )
+                            if has_auto_usage:
+                                assert isinstance(auto_usage, Mapping)
+                                consolidation["automatic_input_tokens"] = int(
+                                    consolidation["automatic_input_tokens"] or 0
+                                ) + int(auto_usage["input_tokens"])
+                                consolidation["automatic_output_tokens"] = int(
+                                    consolidation["automatic_output_tokens"] or 0
+                                ) + int(auto_usage["output_tokens"])
+                            else:
+                                _mark_consolidation_incomplete("missing_automatic_consolidation_tokens")
+
+                    if not client_tracks_auto or c_res.get("telemetry_confirmed") is not True:
+                        if not client_tracks_auto:
+                            _mark_consolidation_incomplete("automatic_consolidation_telemetry_unavailable")
+                        elif c_res.get("telemetry_confirmed") is not True:
+                            _mark_consolidation_incomplete("consolidation_telemetry_unconfirmed")
+
+                    if consolidation["telemetry_status"] == "complete":
+                        assert isinstance(usage, Mapping)
                         for uk in (
                             "input_tokens",
                             "output_tokens",
                             "cache_read_input_tokens",
                             "cache_creation_input_tokens",
                         ):
-                            if usage.get(uk) is not None and consolidation[uk] is not None:
-                                consolidation[uk] = int(consolidation[uk]) + int(usage[uk])
-                        if usage.get("cost_usd") is not None:
-                            consolidation["cost_usd"] = float(consolidation["cost_usd"] or 0.0) + float(
-                                usage["cost_usd"]
+                            add_val = int(usage.get(uk) or 0)
+                            if isinstance(auto_usage, Mapping):
+                                add_val += int(auto_usage.get(uk) or 0)
+                            if consolidation[uk] is not None:
+                                consolidation[uk] = int(consolidation[uk]) + add_val
+                        call_cost = usage.get("cost_usd")
+                        auto_cost = auto_usage.get("cost_usd") if isinstance(auto_usage, Mapping) else 0.0
+                        if call_cost is not None and auto_cost is not None and consolidation["cost_usd"] is not None:
+                            consolidation["cost_usd"] = float(consolidation["cost_usd"]) + float(call_cost) + float(
+                                auto_cost
                             )
-                    elif consolidation_model is not None and consolidation_provider not in {None, "disabled"}:
-                        # Mark missing token sample explicitly rather than silently treating model cost as 0
-                        consolidation["input_tokens"] = None
-                        consolidation["output_tokens"] = None
+                        elif consolidation_model is not None and consolidation_provider not in {None, "disabled"}:
+                            consolidation["cost_usd"] = None
 
             assertion_outcomes = [
-                evaluate_checkpoint(cp, workspace, resp.response_text, memory_events_log)
+                evaluate_checkpoint(
+                    cp,
+                    workspace,
+                    resp.response_text,
+                    memory_events_log,
+                    command_runner=command_runner,
+                )
                 for cp in checkpoints_by_turn.get(turn_num, [])
             ]
 
@@ -1713,8 +2710,26 @@ async def _run_single_arm(
         status = "failed"
         run_error = f"{type(exc).__name__}: {exc}"
     finally:
+        close_err: str | None = None
         if memory_client is not None:
-            await memory_client.close()
+            try:
+                await memory_client.close()
+            except Exception as exc:
+                close_err = f"memory_client.close failed: {type(exc).__name__}: {exc}"
+        if provisioned_store is not None and memory_store_provisioner is not None:
+            try:
+                await memory_store_provisioner.teardown(provisioned_store)
+                if store_isolation is not None:
+                    store_isolation["cleanup_succeeded"] = True
+                if close_err:
+                    cleanup_error = close_err
+            except Exception as exc:
+                teardown_err = f"store teardown failed: {type(exc).__name__}: {exc}"
+                cleanup_error = f"{close_err}; {teardown_err}" if close_err else teardown_err
+                if store_isolation is not None:
+                    store_isolation["cleanup_succeeded"] = False
+        elif close_err:
+            cleanup_error = close_err
 
     return make_arm_run(
         arm=arm,
@@ -1727,6 +2742,8 @@ async def _run_single_arm(
         cold_start=cold_start,
         status=status,
         error=run_error,
+        cleanup_error=cleanup_error,
+        store_isolation=store_isolation,
         turns=turn_records,
         consolidation=consolidation,
         started_at=started_iso,
@@ -1743,6 +2760,9 @@ async def run_benchmark(
     repetitions: int,
     agent: AgentAdapter,
     memory_client_factory: Callable[[str], MemoryClient] | None = None,
+    memory_store_provisioner: MemoryStoreProvisioner | None = None,
+    mcp_client_factory: Callable[[ProvisionedStoreConfig], MemoryClient] | None = None,
+    command_runner: CommandRunner | None = None,
     workspace_root: Path | None = None,
     keep_workspaces: bool = False,
     cache_accounting_mode: str = "inclusive",
@@ -1767,12 +2787,25 @@ async def run_benchmark(
     ceiling = context_budget_ceiling if context_budget_ceiling is not None else int(meta.get("default_context_ceiling", 2500))
     expected_turns = min(len(scenario["turns"]), max_turns) if max_turns is not None else len(scenario["turns"])
 
+    # Fail closed before starting any arm if an executable checkpoint lacks a sandbox runner.
+    active_turn_nums = {int(t["turn"]) for t in scenario["turns"][:expected_turns]}
+    has_exec_checkpoint = any(
+        int(cp["turn"]) in active_turn_nums and (cp.get("verifier") or {}).get("type") == "command_exit_zero"
+        for cp in scenario.get("checkpoints", [])
+    )
+    if has_exec_checkpoint and command_runner is None:
+        raise SandboxUnavailableError(
+            "Scenario includes command_exit_zero checkpoints; an isolated container command_runner is required."
+        )
+
     created_temp = workspace_root is None
     ws_root = workspace_root or Path(tempfile.mkdtemp(prefix="cortex-bench-"))
     ws_root.mkdir(parents=True, exist_ok=True)
 
     runs: list[dict[str, Any]] = []
     seen_arms: set[str] = set()
+    seen_postgres_targets: set[tuple[str, int, str]] = set()
+    seen_neo4j_targets: set[tuple[str, int]] = set()
     try:
         for pair_id in range(1, repetitions + 1):
             arm_order = ["baseline", "cortex"] if pair_id % 2 == 1 else ["cortex", "baseline"]
@@ -1790,6 +2823,11 @@ async def run_benchmark(
                     agent=agent,
                     model=model,
                     memory_client_factory=memory_client_factory,
+                    memory_store_provisioner=memory_store_provisioner,
+                    mcp_client_factory=mcp_client_factory,
+                    command_runner=command_runner,
+                    seen_postgres_targets=seen_postgres_targets,
+                    seen_neo4j_targets=seen_neo4j_targets,
                     cold_start=cold_start,
                     working_window_turns=win_turns,
                     memory_max_tokens=mem_tokens,
@@ -1899,6 +2937,50 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Repeatable argument for CortexMemory MCP server (defaults to -m cortex.mcp.server).",
     )
+    parser.add_argument(
+        "--sandbox-image",
+        default=DEFAULT_SANDBOX_IMAGE,
+        help="Local Docker image for isolated fixture test and checkpoint execution.",
+    )
+    parser.add_argument(
+        "--sandbox-timeout-seconds",
+        type=float,
+        default=DEFAULT_SANDBOX_TIMEOUT_SECONDS,
+        help="Per-command timeout inside the isolated container sandbox.",
+    )
+    parser.add_argument(
+        "--sandbox-memory",
+        default=DEFAULT_SANDBOX_MEMORY,
+        help="Docker memory limit (and swap cap) for sandbox containers.",
+    )
+    parser.add_argument(
+        "--sandbox-cpus",
+        type=float,
+        default=DEFAULT_SANDBOX_CPUS,
+        help="Docker CPU quota for sandbox containers.",
+    )
+    parser.add_argument(
+        "--sandbox-pids-limit",
+        type=int,
+        default=DEFAULT_SANDBOX_PIDS_LIMIT,
+        help="Docker PIDs limit for sandbox containers.",
+    )
+    parser.add_argument(
+        "--postgres-image",
+        default=DEFAULT_POSTGRES_IMAGE,
+        help="Local Docker image for disposable per-arm Postgres stores.",
+    )
+    parser.add_argument(
+        "--neo4j-image",
+        default=DEFAULT_NEO4J_IMAGE,
+        help="Local Docker image for disposable per-arm Neo4j stores.",
+    )
+    parser.add_argument(
+        "--store-readiness-timeout-seconds",
+        type=float,
+        default=DEFAULT_STORE_READINESS_TIMEOUT_SECONDS,
+        help="Startup readiness timeout per disposable Postgres/Neo4j container.",
+    )
     parser.add_argument("--output", type=Path, required=True, help="Output JSON path for raw benchmark results.")
     parser.add_argument(
         "--sanitize-summary-out",
@@ -1966,14 +3048,54 @@ def main(argv: Sequence[str] | None = None) -> int:
         api_key = os.environ.get("ANTHROPIC_API_KEY")
         if not api_key:
             parser.error("Live benchmark with --provider anthropic requires ANTHROPIC_API_KEY to be set.")
-        agent: AgentAdapter = AnthropicAgentAdapter(api_key=api_key)
     else:
         api_key = os.environ.get("OPENAI_API_KEY")
         if not api_key:
             parser.error("Live benchmark with --provider openai requires OPENAI_API_KEY to be set.")
-        agent = OpenAIAgentAdapter(api_key=api_key)
+
+    sandbox_runner = DockerSandboxRunner(
+        image=args.sandbox_image,
+        timeout_seconds=args.sandbox_timeout_seconds,
+        memory_limit=args.sandbox_memory,
+        cpus=args.sandbox_cpus,
+        pids_limit=args.sandbox_pids_limit,
+    )
+    store_provisioner = DockerMemoryStoreProvisioner(
+        postgres_image=args.postgres_image,
+        neo4j_image=args.neo4j_image,
+        init_sql_path=DEFAULT_POSTGRES_INIT_SQL,
+        readiness_timeout_seconds=args.store_readiness_timeout_seconds,
+    )
+
+    # Fail closed before instantiating adapters, provisioning stores, or calling any live API.
+    try:
+        sandbox_runner.verify_available()
+        store_provisioner.verify_available()
+    except (SandboxUnavailableError, StoreIsolationError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.provider == "anthropic":
+        agent: AgentAdapter = AnthropicAgentAdapter(api_key=api_key, command_runner=sandbox_runner)
+    else:
+        agent = OpenAIAgentAdapter(api_key=api_key, command_runner=sandbox_runner)
 
     mcp_args = args.mcp_args if args.mcp_args is not None else ["-m", "cortex.mcp.server"]
+    consolidation_api_key = (
+        os.environ.get("CORTEX_LLM_API_KEY")
+        if args.consolidation_provider and args.consolidation_provider != "disabled"
+        else None
+    )
+
+    def _build_mcp_client(store: ProvisionedStoreConfig) -> MemoryClient:
+        env = build_isolated_mcp_env(
+            store,
+            consolidation_provider=args.consolidation_provider,
+            consolidation_model=args.consolidation_model,
+            consolidation_api_key=consolidation_api_key,
+        )
+        return StdioMcpMemoryClient(args.mcp_command, mcp_args, env=env)
+
     report = asyncio.run(
         run_benchmark(
             scenario=scenario,
@@ -1981,7 +3103,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             model=args.model,
             repetitions=args.repetitions,
             agent=agent,
-            memory_client_factory=lambda _ns: StdioMcpMemoryClient(args.mcp_command, mcp_args),
+            memory_store_provisioner=store_provisioner,
+            mcp_client_factory=_build_mcp_client,
+            command_runner=sandbox_runner,
             workspace_root=args.workspace_root,
             keep_workspaces=args.keep_workspaces,
             cache_accounting_mode=cache_mode,

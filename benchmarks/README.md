@@ -42,12 +42,14 @@ uv run python benchmarks/run_refactor.py \
   --validate-only
 ```
 
-### 2. Live paired benchmark (requires Docker stores + explicit model credentials)
+### 2. Live paired benchmark (requires Docker sandbox + ephemeral DB images + explicit model credentials)
 
-Start PostgreSQL 16 and Neo4j 5.26 and configure your chosen provider credentials (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`) plus optional consolidation settings (`CORTEX_LLM_PROVIDER`, `CORTEX_LLM_MODEL`, `CORTEX_LLM_API_KEY`).
+Ensure Docker is running and the sandbox, PostgreSQL 16, and Neo4j 5.26 images are pulled locally (the runner fails closed if any required image or Docker daemon is unavailable, and does **not** use shared default Compose databases). Configure your chosen provider credentials (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`) plus optional consolidation settings (`CORTEX_LLM_PROVIDER`, `CORTEX_LLM_MODEL`, `CORTEX_LLM_API_KEY`).
 
 ```bash
-docker compose -f docker/docker-compose.yml up -d
+docker pull python:3.12-slim
+docker pull postgres:16-alpine
+docker pull neo4j:5.26-community
 
 uv run python benchmarks/run_refactor.py \
   --scenario benchmarks/scenarios/refactor_50_turns.json \
@@ -59,9 +61,11 @@ uv run python benchmarks/run_refactor.py \
 
 Keep raw run outputs local (do not commit raw responses, diffs, or workspace logs). Publish only sanitized aggregates in this file.
 
-Optional reproducibility flags:
+Optional reproducibility and isolation flags:
 - `--provider anthropic|openai` (default: `anthropic`)
 - `--consolidation-provider disabled|anthropic|openai` and `--consolidation-model ID`
+- `--sandbox-image IMAGE` (default: `python:3.12-slim`), `--sandbox-timeout-seconds SEC` (default: `60`), `--sandbox-memory LIMIT` (default: `256m`), `--sandbox-cpus N` (default: `1.0`), `--sandbox-pids-limit N` (default: `64`)
+- `--postgres-image IMAGE` (default: `postgres:16-alpine`), `--neo4j-image IMAGE` (default: `neo4j:5.26-community`), `--store-readiness-timeout-seconds SEC` (default: `60`)
 - `--cache-accounting-mode inclusive|additive` (defaults: `additive` for Anthropic, `inclusive` for OpenAI)
 - `--pricing-json PATH` (maps model IDs to `input_per_mtok`, `cached_input_per_mtok`, `output_per_mtok`)
 - `--max-turns N` (enforces the exact same turn limit in both arms)
@@ -72,13 +76,14 @@ Optional reproducibility flags:
 ## Experimental Protocol
 
 1. **Paired Design & Arm Alternation:** Odd pairs (`pair_id` 1, 3, 5, ...) run `["baseline", "cortex"]`; even pairs (`pair_id` 2, 4, 6, ...) run `["cortex", "baseline"]`.
-2. **Fresh Workspaces & Namespaces:** Every `(pair_id, arm)` run receives a fresh copy of `benchmarks/fixture/` and a unique `session_id` / `memory_namespace`.
-3. **Identical Conditions:** Both arms receive identical repo tools (`list_files`, `read_file`, `write_file`, `edit_file`, `search_text`, `run_tests`, sandboxed to the run workspace), identical scripted prompts in the exact same order, identical model ID, temperature (`0.0`), max output tokens, timeout, and turn limit.
-4. **History Difference Under Test:**
+2. **Fresh Workspaces & Isolated Stores:** Every `(pair_id, arm)` run receives a fresh copy of `benchmarks/fixture/` and a unique `session_id` / `memory_namespace`. Each live CortexMemory arm additionally provisions fresh disposable Postgres and Neo4j Docker containers with ephemeral credentials bound to loopback ephemeral ports (initialized from `docker/postgres-init/01-schema.sql`), refuses shared default targets/passwords or reused URLs, and guarantees failure-safe container teardown in `finally` blocks.
+3. **Containerized Execution (Fail Closed):** Both agent `run_tests` tool calls and all `command_exit_zero` checkpoints execute inside disposable Docker containers with `--network none`, `--read-only`, `--tmpfs /tmp:rw,noexec,nosuid,size=64m`, `--cap-drop ALL`, `--security-opt no-new-privileges`, `--ipc none`, non-root `--user 65534:65534`, bounded memory/CPUs/PIDs, a fixture-only `:ro` bind mount, minimal host env (no inherited API or DB secrets), and explicit timeout with forced container removal. Host execution is disabled and fails closed if Docker or the sandbox image is unavailable.
+4. **Identical Conditions:** Both arms receive identical repo tools (`list_files`, `read_file`, `write_file`, `edit_file`, `search_text`, `run_tests`, sandboxed to the run workspace), identical scripted prompts in the exact same order, identical model ID, temperature (`0.0`), max output tokens, timeout, and turn limit.
+5. **History Difference Under Test:**
    - **Baseline:** retains full running turn history.
    - **CortexMemory:** retains the documented working window (last 5 turns) plus MCP recall (`cortex_query_memory`), logs episodes (`cortex_record_event`), updates scratchpad (`cortex_update_scratchpad`), checks error loops (`cortex_check_error_loop`), and invokes consolidation (`cortex_force_consolidation`) at scenario checkpoints.
-5. **MCP Compatibility:** `StdioMcpMemoryClient` inspects the connected server's tool schemas at initialization and passes optional post-integration arguments (`temporal_point` on `cortex_query_memory`, `session_id` on `cortex_force_consolidation`) when supported.
-6. **Cold-Start Labeling:** The first run of each arm is labeled `cold_start: true` (and `cold_start: true` on turn 1). Subsequent pairs are labeled `cold_start: false`.
+6. **MCP Compatibility:** `StdioMcpMemoryClient` runs with an explicit allowlisted env (no inherited agent API keys or unrelated secrets), inspects the connected server's tool schemas at initialization, and passes optional post-integration arguments (`temporal_point` on `cortex_query_memory`, `session_id` on `cortex_force_consolidation`) when supported.
+7. **Cold-Start Labeling:** The first run of each arm is labeled `cold_start: true` (and `cold_start: true` on turn 1). Subsequent pairs are labeled `cold_start: false`.
 
 ## Metric Definitions
 
@@ -88,13 +93,13 @@ All definitions are embedded verbatim in every output JSON under `definitions` a
 - **Cache Accounting Mode:**
   - `inclusive` (e.g., OpenAI): `input_tokens` is provider-reported total prompt tokens including cached tokens; `cache_read_input_tokens` is reported separately as a subset.
   - `additive` (e.g., Anthropic): `input_tokens` is provider-reported uncached prompt tokens; effective prompt tokens equal `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`. If cache reporting differs asymmetrically between arms in a pair, the pair is excluded with `asymmetric_cache_accounting`.
-- **Consolidation Usage:** Recorded separately under `consolidation` (`model`, `provider`, `input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `events_consolidated`, `graph_mutations`, `calls`, `latency_ms`, `cost_usd`). Both `hot_path_input_token_reduction_pct` (turn prompts only) and `input_token_reduction_pct` (including consolidation input tokens) are reported.
+- **Consolidation Usage & Telemetry Completeness:** Recorded separately under `consolidation` (`model`, `provider`, `telemetry_status`, `automatic_calls_tracked`, `automatic_calls`, `manual_calls`, `input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `manual_input_tokens`, `manual_output_tokens`, `automatic_input_tokens`, `automatic_output_tokens`, `events_consolidated`, `graph_mutations`, `calls`, `latency_ms`, `cost_usd`, `incomplete_reasons`). Until confirmed telemetry covers both manual and automatic background consolidation calls (which the current MCP server does not yet expose), `telemetry_status` is explicitly marked `unconfirmed` or `incomplete`, unknown totals remain `null` (never coerced to `0`), and `consolidation_cost_complete` is `false`. Both `hot_path_input_token_reduction_pct` (turn prompts only) and `input_token_reduction_pct` (including consolidation input tokens) are reported.
 - **Latency Metrics:**
   - `ttft_ms`: monotonic wall-clock ms from request dispatch to first streamed token (`null` when non-streaming or unobserved).
   - `latency_ms`: monotonic wall-clock ms from turn dispatch to turn completion including in-turn repo tool calls.
   - `event_ingestion_latency_ms`: wall-clock ms for `cortex_record_event` (CortexMemory arm).
   - `memory_query_latency_ms`: wall-clock ms for `cortex_query_memory` (CortexMemory arm).
-- **Exclusion Policy:** A pair is marked `comparable: false` with explicit `exclusion_reasons` (and excluded from reduction aggregates) if either arm is missing, failed, incomplete, has any failed turn, lacks `input_tokens`, has asymmetric cache reporting (`additive` mode), or ran consolidation with a configured model without reporting consolidation token counts. Failed and missing runs are never coerced to zero tokens or presented as gains.
+- **Exclusion Policy:** A pair is marked `comparable: false` with explicit `exclusion_reasons` (and excluded from reduction aggregates) if either arm is missing, failed, incomplete, has any failed turn, lacks `input_tokens`, has asymmetric cache reporting (`additive` mode), or has incomplete/unconfirmed consolidation telemetry (including untracked automatic calls or missing token counts). Failed and missing runs are never coerced to zero tokens or presented as gains.
 
 ## Sanitized Aggregate Results
 
