@@ -1676,7 +1676,8 @@ async def test_stdio_mcp_client_isolated_cwd_blocks_host_dotenv_and_preserves_im
     (sentinel_src / "rel_import_marker.py").write_text("MARKER = 'imported-via-rel-pythonpath'\n", encoding="utf-8")
 
     monkeypatch.chdir(fake_checkout)
-    monkeypatch.setenv("PYTHONPATH", "rel_src")
+    checkout_src = Path(__file__).resolve().parents[2] / "src"
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(("rel_src", str(checkout_src))))
     monkeypatch.setenv("CORTEX_LLM_PROVIDER", "anthropic")
     monkeypatch.setenv("CORTEX_LLM_MODEL", "host-env-sentinel")
     monkeypatch.setenv("CORTEX_LLM_API_KEY", "sk-host-env-sentinel")
@@ -1731,9 +1732,7 @@ async def test_stdio_mcp_client_isolated_cwd_blocks_host_dotenv_and_preserves_im
         assert info["cwd"] == str(child_cwd.resolve())
         assert info["cwd_entries"] == []
         assert info["marker"] == "imported-via-rel-pythonpath"
-        assert info["cortex_server_file"].endswith("src/cortex/mcp/server.py") or "cortex/mcp/server.py" in info[
-            "cortex_server_file"
-        ]
+        assert Path(info["cortex_server_file"]) == checkout_src / "cortex/mcp/server.py"
         # Zero host .env or host env sentinels loaded; disabled LLM pinned explicitly.
         assert info["llm_provider"] == "disabled"
         assert info["llm_model"] == ""
