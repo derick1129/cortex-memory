@@ -1,14 +1,16 @@
 import contextlib
 import inspect
+from datetime import datetime, timezone
 import json
 import math
-from typing import Any, AsyncIterator, List, Optional, Sequence, Tuple
+from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Tuple
 from uuid import UUID
 import asyncpg
 from cortex.core.models import EpisodicEvent, EventType, OutcomeStatus
 
 DEFAULT_BATCH_LIMIT = 25
 MAX_BATCH_LIMIT = 50
+DEFAULT_EPISODIC_LIMIT = 15
 DEFAULT_QUERY_TIMEOUT = 10.0
 
 SCHEMA_DDL = """
@@ -53,14 +55,34 @@ def _validate_timeout(timeout: float) -> float:
     return float(timeout)
 
 
-def _row_to_event(row: Any) -> EpisodicEvent:
-    raw_payload = row["payload"]
+def _normalize_aware_utc(value: datetime, name: str = "temporal_point") -> datetime:
+    if not isinstance(value, datetime):
+        raise ValueError(f"{name} must be a timezone-aware datetime, got {type(value).__name__}.")
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{name} must include an explicit timezone offset.")
+    return value.astimezone(timezone.utc)
+
+
+def _decode_payload(raw_payload: Any) -> Dict[str, Any]:
     if isinstance(raw_payload, str):
-        payload = json.loads(raw_payload)
-    elif raw_payload is None:
-        payload = {}
-    else:
-        payload = dict(raw_payload)
+        return json.loads(raw_payload)
+    if raw_payload is None:
+        return {}
+    return dict(raw_payload)
+
+
+def _extract_first_text(mapping: Dict[str, Any], keys: Tuple[str, ...]) -> Optional[str]:
+    for key in keys:
+        value = mapping.get(key)
+        if value is not None:
+            text = str(value).strip()
+            if text:
+                return text
+    return None
+
+
+def _row_to_event(row: Any) -> EpisodicEvent:
+    payload = _decode_payload(row["payload"])
 
     raw_hash = row["content_hash"]
     content_hash = str(raw_hash).strip() if raw_hash is not None else ""
@@ -79,6 +101,30 @@ def _row_to_event(row: Any) -> EpisodicEvent:
         consolidated=bool(row["consolidated"]),
         consolidated_at=row["consolidated_at"],
     )
+
+
+def _row_to_failure_hit(row: Any, query_hash: str) -> Dict[str, Any]:
+    payload = _decode_payload(row["payload"])
+    raw_hash = row["content_hash"]
+    content_hash = str(raw_hash).strip() if raw_hash is not None else ""
+    exact_hash_match = bool(query_hash and content_hash == query_hash)
+
+    return {
+        "event_id": row["event_id"],
+        "session_id": row["session_id"],
+        "turn_index": row["turn_index"],
+        "valid_time": row["valid_time"],
+        "recorded_time": row["recorded_time"],
+        "event_type": str(row["event_type"]),
+        "target_entity": row["target_entity"],
+        "payload": payload,
+        "outcome_status": str(row["outcome_status"]),
+        "content_hash": content_hash,
+        "summary": _extract_first_text(payload, ("summary", "error", "stderr", "message")),
+        "remedy": _extract_first_text(payload, ("remedy", "fix", "resolution")),
+        "exact_hash_match": exact_hash_match,
+        "match_type": "exact_hash" if exact_hash_match else "target_entity",
+    }
 
 
 class EpisodeBatch:
@@ -171,6 +217,91 @@ class PostgresEpisodicStore:
                 event.content_hash,
             )
         return event.event_id, event.content_hash
+
+    async def find_related_failures(
+        self,
+        query_hash: str,
+        target_entity: Optional[str],
+        temporal_point: datetime,
+        limit: int = DEFAULT_EPISODIC_LIMIT,
+    ) -> List[Dict[str, Any]]:
+        """Find failed episodes at or before temporal_point matching query_hash or target_entity.
+
+        Ranks exact hash matches first, then most recent valid_time and event_id DESC.
+        """
+        cutoff = _normalize_aware_utc(temporal_point, name="temporal_point")
+        validated_limit = _validate_limit(limit)
+        normalized_hash = query_hash.strip() if isinstance(query_hash, str) else ""
+        normalized_target = (
+            target_entity.strip()
+            if isinstance(target_entity, str) and target_entity.strip()
+            else None
+        )
+
+        if not normalized_hash and normalized_target is None:
+            return []
+
+        async with self._acquire() as conn:
+            if normalized_hash and normalized_target is not None:
+                query = """
+                SELECT event_id, session_id, turn_index, valid_time, recorded_time,
+                       event_type, target_entity, payload, outcome_status, content_hash,
+                       (content_hash = $1) AS exact_hash_match
+                FROM episodic_events
+                WHERE outcome_status = 'FAILED'
+                  AND valid_time <= $3
+                  AND (content_hash = $1 OR target_entity = $2)
+                ORDER BY (content_hash = $1) DESC, valid_time DESC, event_id DESC
+                LIMIT $4
+                """
+                rows = await conn.fetch(
+                    query,
+                    normalized_hash,
+                    normalized_target,
+                    cutoff,
+                    validated_limit,
+                    timeout=self.query_timeout,
+                )
+            elif normalized_hash:
+                query = """
+                SELECT event_id, session_id, turn_index, valid_time, recorded_time,
+                       event_type, target_entity, payload, outcome_status, content_hash,
+                       TRUE AS exact_hash_match
+                FROM episodic_events
+                WHERE outcome_status = 'FAILED'
+                  AND valid_time <= $2
+                  AND content_hash = $1
+                ORDER BY valid_time DESC, event_id DESC
+                LIMIT $3
+                """
+                rows = await conn.fetch(
+                    query,
+                    normalized_hash,
+                    cutoff,
+                    validated_limit,
+                    timeout=self.query_timeout,
+                )
+            else:
+                query = """
+                SELECT event_id, session_id, turn_index, valid_time, recorded_time,
+                       event_type, target_entity, payload, outcome_status, content_hash,
+                       FALSE AS exact_hash_match
+                FROM episodic_events
+                WHERE outcome_status = 'FAILED'
+                  AND valid_time <= $2
+                  AND target_entity = $1
+                ORDER BY valid_time DESC, event_id DESC
+                LIMIT $3
+                """
+                rows = await conn.fetch(
+                    query,
+                    normalized_target,
+                    cutoff,
+                    validated_limit,
+                    timeout=self.query_timeout,
+                )
+
+        return [_row_to_failure_hit(row, normalized_hash) for row in rows]
 
     async def check_repetitive_loop(self, session_id: str, content_hash: str) -> int:
         async with self._acquire() as conn:

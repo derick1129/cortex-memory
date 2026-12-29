@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 import asyncio
@@ -7,6 +7,7 @@ import pytest
 
 from cortex.core.models import EpisodicEvent, EventType, OutcomeStatus
 from cortex.storage.postgres_store import (
+    DEFAULT_EPISODIC_LIMIT,
     DEFAULT_QUERY_TIMEOUT,
     EpisodeBatch,
     PostgresEpisodicStore,
@@ -451,5 +452,143 @@ async def test_claim_batch_rejects_invalid_timeout(bad_timeout):
     with pytest.raises(ValueError, match="timeout"):
         async with store.claim_batch(timeout=bad_timeout):
             pass
+
+    mock_pool.acquire.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_find_related_failures_hash_and_target_ranks_exact_hash_first():
+    store = PostgresEpisodicStore(postgres_url="postgresql://localhost/dummy", query_timeout=4.5)
+    ev1, ev2 = uuid4(), uuid4()
+    query_hash = "a" * 64
+    other_hash = "b" * 64
+    cutoff_ist = datetime(2026, 12, 30, 17, 30, tzinfo=timezone(timedelta(hours=5, minutes=30)))
+    cutoff_utc = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+
+    rows = [
+        _make_record(
+            ev1,
+            target_entity="other.py",
+            outcome_status="FAILED",
+            event_type="test_failure",
+            content_hash=query_hash + "  ",
+            payload=json.dumps({"stderr": "JWT expired", "remedy": "Rotate signing key"}),
+            valid_time=cutoff_utc - timedelta(minutes=10),
+        ),
+        _make_record(
+            ev2,
+            target_entity="src/auth.py",
+            outcome_status="FAILED",
+            event_type="test_failure",
+            content_hash=other_hash,
+            payload={"error": "Timeout", "fix": "Increase retry backoff"},
+            valid_time=cutoff_utc - timedelta(minutes=1),
+        ),
+    ]
+    mock_conn, _ = _make_mock_conn(rows)
+    _attach_pool(store, mock_conn)
+
+    hits = await store.find_related_failures(
+        query_hash=query_hash,
+        target_entity="src/auth.py",
+        temporal_point=cutoff_ist,
+        limit=10,
+    )
+
+    assert [h["event_id"] for h in hits] == [ev1, ev2]
+    assert hits[0]["exact_hash_match"] is True
+    assert hits[0]["match_type"] == "exact_hash"
+    assert hits[0]["content_hash"] == query_hash
+    assert hits[0]["summary"] == "JWT expired"
+    assert hits[0]["remedy"] == "Rotate signing key"
+    assert hits[1]["exact_hash_match"] is False
+    assert hits[1]["match_type"] == "target_entity"
+    assert hits[1]["summary"] == "Timeout"
+    assert hits[1]["remedy"] == "Increase retry backoff"
+
+    fetch_args, fetch_kwargs = mock_conn.fetch.call_args
+    sql = fetch_args[0]
+    assert "outcome_status = 'FAILED'" in sql
+    assert "valid_time <= $3" in sql
+    assert "(content_hash = $1 OR target_entity = $2)" in sql
+    assert "ORDER BY (content_hash = $1) DESC, valid_time DESC, event_id DESC" in sql
+    assert "LIMIT $4" in sql
+    assert fetch_args[1:] == (query_hash, "src/auth.py", cutoff_utc, 10)
+    assert fetch_kwargs["timeout"] == 4.5
+
+
+@pytest.mark.asyncio
+async def test_find_related_failures_hash_only_and_target_only():
+    store = PostgresEpisodicStore(postgres_url="postgresql://localhost/dummy")
+    cutoff = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+    ev1 = uuid4()
+    query_hash = "c" * 64
+
+    mock_conn, _ = _make_mock_conn(
+        [
+            _make_record(
+                ev1,
+                outcome_status="FAILED",
+                content_hash=query_hash,
+                payload={"message": "Crash", "resolution": "Guard None"},
+                valid_time=cutoff,
+            )
+        ]
+    )
+    _attach_pool(store, mock_conn)
+
+    hits_hash = await store.find_related_failures(query_hash, None, cutoff)
+    assert len(hits_hash) == 1
+    assert hits_hash[0]["exact_hash_match"] is True
+    assert hits_hash[0]["remedy"] == "Guard None"
+    assert hits_hash[0]["summary"] == "Crash"
+    fetch_args, _ = mock_conn.fetch.call_args
+    assert "content_hash = $1" in fetch_args[0]
+    assert "target_entity = " not in fetch_args[0]
+    assert fetch_args[1:] == (query_hash, cutoff, DEFAULT_EPISODIC_LIMIT)
+
+    mock_conn2, _ = _make_mock_conn(
+        [
+            _make_record(
+                ev1,
+                outcome_status="FAILED",
+                target_entity="src/app.py",
+                content_hash="d" * 64,
+                payload={"summary": "Build failed"},
+                valid_time=cutoff,
+            )
+        ]
+    )
+    _attach_pool(store, mock_conn2)
+
+    hits_target = await store.find_related_failures("  ", " src/app.py ", cutoff, limit=5)
+    assert len(hits_target) == 1
+    assert hits_target[0]["exact_hash_match"] is False
+    assert hits_target[0]["match_type"] == "target_entity"
+    assert hits_target[0]["remedy"] is None
+    assert hits_target[0]["summary"] == "Build failed"
+    fetch_args2, _ = mock_conn2.fetch.call_args
+    assert "target_entity = $1" in fetch_args2[0]
+    assert "content_hash = " not in fetch_args2[0]
+    assert fetch_args2[1:] == ("src/app.py", cutoff, 5)
+
+
+@pytest.mark.asyncio
+async def test_find_related_failures_empty_inputs_and_validation():
+    store = PostgresEpisodicStore(postgres_url="postgresql://localhost/dummy")
+    mock_pool = MagicMock()
+    store._pool = mock_pool
+    cutoff = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+
+    assert await store.find_related_failures("", None, cutoff) == []
+    assert await store.find_related_failures("   ", "  ", cutoff) == []
+    mock_pool.acquire.assert_not_called()
+
+    with pytest.raises(ValueError, match="timezone"):
+        await store.find_related_failures("a" * 64, "src/app.py", datetime(2026, 12, 30, 12, 0))
+
+    for bad_limit in (0, -1, 51, True, False):
+        with pytest.raises(ValueError, match="limit"):
+            await store.find_related_failures("a" * 64, "src/app.py", cutoff, limit=bad_limit)
 
     mock_pool.acquire.assert_not_called()

@@ -278,7 +278,42 @@ class MissingGraphEndpointError(ValueError):
 
 
 DEFAULT_TX_TIMEOUT = 10.0
+DEFAULT_TRAVERSAL_LIMIT = 15
+MAX_TRAVERSAL_DEPTH = 2
 DEPENDENCY_LOCK_ID = "__cortex_depends_on_lock__"
+RECALL_DEPENDENCY_REL_TYPES = ("DEPENDS_ON", "USES_PROTOCOL")
+
+
+def _validate_positive_int(value: int, name: str, *, maximum: Optional[int] = None) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"{name} must be at most {maximum}, got {value!r}")
+    return value
+
+
+def _normalize_temporal_point(temporal_point: datetime, name: str = "temporal_point") -> datetime:
+    if not isinstance(temporal_point, datetime):
+        raise ValueError(f"{name} must be a timezone-aware datetime, got {type(temporal_point).__name__}.")
+    if temporal_point.tzinfo is None or temporal_point.utcoffset() is None:
+        raise ValueError(f"{name} must include an explicit timezone offset.")
+    return temporal_point.astimezone(timezone.utc)
+
+
+def _format_edge_context(edges: Sequence[Dict[str, Any]]) -> str:
+    parts: List[str] = []
+    for edge in edges:
+        if not isinstance(edge, dict):
+            continue
+        src = str(edge.get("source_id") or "?").strip() or "?"
+        dst = str(edge.get("target_id") or "?").strip() or "?"
+        rel_type = str(edge.get("rel_type") or "RELATED").strip() or "RELATED"
+        segment = f"{src} -[{rel_type}]-> {dst}"
+        call_pattern = edge.get("call_pattern")
+        if isinstance(call_pattern, str) and call_pattern.strip():
+            segment += f" [{call_pattern.strip()}]"
+        parts.append(segment)
+    return "; ".join(parts)
 
 
 def _validate_timeout(timeout: float) -> float:
@@ -813,17 +848,18 @@ class Neo4jGraphStore:
         merged = sorted(best_by_identity.values(), key=_vector_hit_sort_key)
         return merged[:validated_top_k]
 
-    async def traverse_dependencies(
+    async def inspect_graph(
         self,
         entity_id: str,
         temporal_point: Optional[datetime] = None,
         max_depth: int = 2,
     ) -> List[Dict[str, Any]]:
-        """Traverse relationship paths bounded by bi-temporal validity."""
+        """Legacy relationship traversal for cortex_inspect_graph across all relationship types."""
         assert self._driver is not None, "Neo4j driver is not connected."
+        validated_depth = _validate_positive_int(max_depth, "max_depth")
         t_check = _to_utc_iso(temporal_point or datetime.now(timezone.utc))
         cypher = f"""
-        MATCH path = (root {{id: $entity_id}})-[r*1..{max_depth}]-(neighbor)
+        MATCH path = (root {{id: $entity_id}})-[r*1..{validated_depth}]-(neighbor)
         WHERE ALL(rel IN r WHERE rel.valid_from <= $t_check AND (rel.valid_to IS NULL OR rel.valid_to > $t_check))
         RETURN neighbor.id AS id, neighbor.name AS name, labels(neighbor) AS labels, length(path) AS depth
         LIMIT 25
@@ -831,6 +867,139 @@ class Neo4jGraphStore:
         async with self._driver.session() as session:
             result = await session.run(cypher, entity_id=entity_id, t_check=t_check)
             return await result.data()
+
+    async def traverse_dependencies(
+        self,
+        entity_id: str,
+        temporal_point: Optional[datetime] = None,
+        max_depth: int = MAX_TRAVERSAL_DEPTH,
+        *,
+        limit: int = DEFAULT_TRAVERSAL_LIMIT,
+    ) -> List[Dict[str, Any]]:
+        """Traverse dependency relationships for recall, bounded by half-open bi-temporal validity.
+
+        Scopes traversal to DEPENDS_ON and USES_PROTOCOL edges, converts timestamps with
+        Cypher datetime() on every hop, ranks deterministically (depth, confidence,
+        valid_from, node id, relationship type, edge path), and exposes edge context.
+        """
+        assert self._driver is not None, "Neo4j driver is not connected."
+        if not isinstance(entity_id, str) or not entity_id.strip():
+            raise ValueError("entity_id must be a non-empty string.")
+        validated_depth = _validate_positive_int(
+            max_depth, "max_depth", maximum=MAX_TRAVERSAL_DEPTH
+        )
+        validated_limit = _validate_positive_int(limit, "limit")
+        if temporal_point is None:
+            effective_time = datetime.now(timezone.utc)
+        else:
+            effective_time = _normalize_temporal_point(temporal_point, name="temporal_point")
+        t_check = effective_time.isoformat()
+
+        rel_filter = "|".join(RECALL_DEPENDENCY_REL_TYPES)
+        cypher = f"""
+        MATCH path = (root {{id: $entity_id}})-[r:{rel_filter}*1..{validated_depth}]-(neighbor)
+        WHERE neighbor.id <> $entity_id
+          AND (root.valid_from IS NULL OR datetime(root.valid_from) <= datetime($t_check))
+          AND (root.valid_to IS NULL OR datetime(root.valid_to) > datetime($t_check))
+          AND (neighbor.valid_from IS NULL OR datetime(neighbor.valid_from) <= datetime($t_check))
+          AND (neighbor.valid_to IS NULL OR datetime(neighbor.valid_to) > datetime($t_check))
+          AND ALL(rel IN r WHERE
+            rel.valid_from IS NOT NULL
+            AND datetime(rel.valid_from) <= datetime($t_check)
+            AND (rel.valid_to IS NULL OR datetime(rel.valid_to) > datetime($t_check))
+          )
+        WITH neighbor, path, r,
+             last(r) AS last_rel,
+             length(path) AS depth,
+             reduce(c = 1.0, rel IN r |
+               CASE WHEN coalesce(rel.confidence, 1.0) < c THEN coalesce(rel.confidence, 1.0) ELSE c END
+             ) AS confidence,
+             reduce(vf = head(r).valid_from, rel IN tail(r) |
+               CASE WHEN datetime(rel.valid_from) > datetime(vf) THEN rel.valid_from ELSE vf END
+             ) AS path_valid_from,
+             reduce(vt = head(r).valid_to, rel IN tail(r) |
+               CASE
+                 WHEN vt IS NULL THEN rel.valid_to
+                 WHEN rel.valid_to IS NULL THEN vt
+                 WHEN datetime(rel.valid_to) < datetime(vt) THEN rel.valid_to
+                 ELSE vt
+               END
+             ) AS path_valid_to,
+             [rel IN r | {{
+               source_id: startNode(rel).id,
+               target_id: endNode(rel).id,
+               rel_type: type(rel),
+               valid_from: toString(rel.valid_from),
+               valid_to: toString(rel.valid_to),
+               confidence: coalesce(rel.confidence, 1.0),
+               call_pattern: rel.call_pattern
+             }}] AS edges,
+             reduce(ek = '', rel IN r |
+               ek + '|' + type(rel) + ':' + coalesce(startNode(rel).id, '') + '->' + coalesce(endNode(rel).id, '') + ':' + toString(rel.valid_from)
+             ) AS edge_key
+        ORDER BY depth ASC,
+                 confidence DESC,
+                 datetime(path_valid_from) DESC,
+                 neighbor.id ASC,
+                 type(last_rel) ASC,
+                 edge_key ASC
+        WITH neighbor,
+             head(collect({{
+               id: neighbor.id,
+               name: coalesce(neighbor.name, neighbor.id),
+               labels: labels(neighbor),
+               depth: depth,
+               rel_type: type(last_rel),
+               confidence: confidence,
+               valid_from: toString(path_valid_from),
+               valid_to: toString(path_valid_to),
+               call_pattern: last_rel.call_pattern,
+               description: neighbor.description,
+               status: neighbor.status,
+               path: neighbor.path,
+               edges: edges,
+               edge_key: edge_key
+             }})) AS hit
+        ORDER BY hit.depth ASC,
+                 hit.confidence DESC,
+                 datetime(hit.valid_from) DESC,
+                 hit.id ASC,
+                 hit.rel_type ASC,
+                 hit.edge_key ASC
+        LIMIT $limit
+        RETURN hit.id AS id,
+               hit.name AS name,
+               hit.labels AS labels,
+               hit.depth AS depth,
+               hit.rel_type AS rel_type,
+               hit.confidence AS confidence,
+               hit.valid_from AS valid_from,
+               hit.valid_to AS valid_to,
+               hit.call_pattern AS call_pattern,
+               hit.description AS description,
+               hit.status AS status,
+               hit.path AS path,
+               hit.edges AS edges
+        """
+        async with self._driver.session() as session:
+            result = await session.run(
+                cypher,
+                entity_id=entity_id,
+                t_check=t_check,
+                limit=validated_limit,
+            )
+            records = await result.data()
+
+        enriched: List[Dict[str, Any]] = []
+        for record in records:
+            row = dict(record)
+            edges = row.get("edges")
+            if isinstance(edges, list) and edges and not row.get("edge_context"):
+                edge_context = _format_edge_context(edges)
+                if edge_context:
+                    row["edge_context"] = edge_context
+            enriched.append(row)
+        return enriched
 
     async def applied_episode_ids(self, event_ids: Sequence[UUID]) -> Set[UUID]:
         """Return the subset of event_ids that already have committed Neo4j receipts."""

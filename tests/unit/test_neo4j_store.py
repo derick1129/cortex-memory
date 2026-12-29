@@ -1,7 +1,7 @@
 import asyncio
 import pytest
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
 
@@ -228,7 +228,27 @@ async def test_traverse_dependencies():
     mock_session = AsyncMock()
     mock_result = AsyncMock()
     mock_result.data.return_value = [
-        {"id": "src/core/security.py", "name": "security.py", "labels": ["CodeEntity"], "depth": 1}
+        {
+            "id": "src/core/security.py",
+            "name": "security.py",
+            "labels": ["CodeEntity"],
+            "depth": 1,
+            "rel_type": "DEPENDS_ON",
+            "confidence": 0.9,
+            "valid_from": "2026-09-14T11:00:00+00:00",
+            "valid_to": None,
+            "edges": [
+                {
+                    "source_id": "src/auth/jwt.py",
+                    "target_id": "src/core/security.py",
+                    "rel_type": "DEPENDS_ON",
+                    "valid_from": "2026-09-14T11:00:00+00:00",
+                    "valid_to": None,
+                    "confidence": 0.9,
+                    "call_pattern": "verify_signature()",
+                }
+            ],
+        }
     ]
     mock_session.run.return_value = mock_result
     mock_driver.session.return_value.__aenter__.return_value = mock_session
@@ -236,6 +256,86 @@ async def test_traverse_dependencies():
 
     now = datetime(2026, 9, 14, 12, 0, 0, tzinfo=timezone.utc)
     results = await store.traverse_dependencies(
+        entity_id="src/auth/jwt.py",
+        temporal_point=now,
+        max_depth=2,
+        limit=12,
+    )
+
+    assert len(results) == 1
+    assert results[0]["name"] == "security.py"
+    assert results[0]["edge_context"] == (
+        "src/auth/jwt.py -[DEPENDS_ON]-> src/core/security.py [verify_signature()]"
+    )
+    assert results[0]["edges"][0]["rel_type"] == "DEPENDS_ON"
+    call_args = mock_session.run.call_args
+    cypher = call_args.args[0]
+    kwargs = call_args.kwargs
+    assert "r:DEPENDS_ON|USES_PROTOCOL*1..2" in cypher
+    assert "neighbor.id <> $entity_id" in cypher
+    assert "datetime(rel.valid_from) <= datetime($t_check)" in cypher
+    assert "datetime(rel.valid_to) > datetime($t_check)" in cypher
+    assert "datetime(neighbor.valid_to) > datetime($t_check)" in cypher
+    assert "ORDER BY hit.depth ASC," in cypher
+    assert "hit.confidence DESC," in cypher
+    assert "datetime(hit.valid_from) DESC," in cypher
+    assert "hit.id ASC," in cypher
+    assert "LIMIT $limit" in cypher
+    assert kwargs["entity_id"] == "src/auth/jwt.py"
+    assert kwargs["t_check"] == now.isoformat()
+    assert kwargs["limit"] == 12
+
+
+@pytest.mark.asyncio
+async def test_traverse_dependencies_validation_and_timezone_normalization():
+    store = Neo4jGraphStore(uri="bolt://localhost:7687", user="neo4j", password="password")
+    mock_driver = MagicMock()
+    mock_session = AsyncMock()
+    mock_result = AsyncMock()
+    mock_result.data.return_value = []
+    mock_session.run.return_value = mock_result
+    mock_driver.session.return_value.__aenter__.return_value = mock_session
+    store._driver = mock_driver
+
+    with pytest.raises(ValueError, match="entity_id"):
+        await store.traverse_dependencies("   ")
+
+    with pytest.raises(ValueError, match="max_depth"):
+        await store.traverse_dependencies("src/a.py", max_depth=3)
+
+    with pytest.raises(ValueError, match="max_depth"):
+        await store.traverse_dependencies("src/a.py", max_depth=0)
+
+    with pytest.raises(ValueError, match="limit"):
+        await store.traverse_dependencies("src/a.py", limit=0)
+
+    with pytest.raises(ValueError, match="timezone"):
+        await store.traverse_dependencies("src/a.py", temporal_point=datetime(2026, 9, 14, 12, 0))
+
+    mock_session.run.assert_not_awaited()
+
+    ist_time = datetime(2026, 9, 14, 17, 30, 0, tzinfo=timezone(timedelta(hours=5, minutes=30)))
+    expected_utc = datetime(2026, 9, 14, 12, 0, 0, tzinfo=timezone.utc)
+    await store.traverse_dependencies("src/a.py", temporal_point=ist_time)
+    assert mock_session.run.call_args.kwargs["t_check"] == expected_utc.isoformat()
+    assert mock_session.run.call_args.kwargs["limit"] == 15
+
+
+@pytest.mark.asyncio
+async def test_inspect_graph_preserves_legacy_traversal():
+    store = Neo4jGraphStore(uri="bolt://localhost:7687", user="neo4j", password="password")
+    mock_driver = MagicMock()
+    mock_session = AsyncMock()
+    mock_result = AsyncMock()
+    mock_result.data.return_value = [
+        {"id": "src/core/security.py", "name": "security.py", "labels": ["CodeEntity"], "depth": 1}
+    ]
+    mock_session.run.return_value = mock_result
+    mock_driver.session.return_value.__aenter__.return_value = mock_session
+    store._driver = mock_driver
+
+    now = datetime(2026, 9, 14, 12, 0, 0, tzinfo=timezone.utc)
+    results = await store.inspect_graph(
         entity_id="src/auth/jwt.py",
         temporal_point=now,
         max_depth=3,
@@ -247,6 +347,7 @@ async def test_traverse_dependencies():
     cypher = call_args.args[0]
     kwargs = call_args.kwargs
     assert "r*1..3" in cypher
+    assert "LIMIT 25" in cypher
     assert kwargs["entity_id"] == "src/auth/jwt.py"
     assert kwargs["t_check"] == now.isoformat()
 
