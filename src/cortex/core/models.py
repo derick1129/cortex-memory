@@ -35,6 +35,7 @@ RESERVED_GRAPH_PROPERTIES: frozenset[str] = frozenset({
     "recorded_at",
     "confidence",
     "embedding",
+    "embedding_model",
 })
 
 

@@ -12,7 +12,7 @@ from cortex.core.hashing import compute_content_hash
 from cortex.core.models import EpisodicEvent, EventType, OutcomeStatus
 from cortex.engine.consolidation_daemon import ConsolidationDaemon
 from cortex.engine.consolidation_worker import ConsolidationWorker
-from cortex.engine.embeddings import Embedder, build_embedder
+from cortex.engine.embeddings import Embedder, build_embedder, prepare_embedder
 from cortex.engine.reflection import ReflectionProvider
 from cortex.engine.retrieval import DEFAULT_MAX_TOKENS, MemoryRetriever
 from cortex.engine.working_memory import WorkingMemoryManager
@@ -45,6 +45,7 @@ def _parse_temporal_point(temporal_point: Optional[str]) -> Optional[datetime]:
 async def _initialize_memory_schema(
     postgres_url: str, graph_store: Neo4jGraphStore, embedder: Embedder,
 ) -> None:
+    await prepare_embedder(embedder)
     connection = await asyncpg.connect(postgres_url, timeout=10)
     try:
         async with postgres_advisory_lock(connection):

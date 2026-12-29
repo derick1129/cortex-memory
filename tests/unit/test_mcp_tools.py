@@ -13,10 +13,12 @@ from cortex.config import CortexConfig
 from cortex.core.hashing import compute_content_hash
 from cortex.core.models import EpisodicEvent, EventType, OutcomeStatus
 from cortex.engine.consolidation_daemon import ConsolidationResult
+from cortex.engine.embeddings import FastEmbedder
 from cortex.engine.reflection import AnthropicReflectionProvider
 from cortex.mcp.server import (
     CONSOLIDATION_TELEMETRY_TEMPLATE,
     CONSOLIDATION_TELEMETRY_URI,
+    _initialize_memory_schema,
     create_cortex_mcp_server,
 )
 
@@ -600,3 +602,96 @@ async def test_mcp_exposes_read_only_telemetry_resources_without_extra_tools_or_
                 assert err_data["telemetry_status"] == "incomplete"
                 assert "pending_episode_count_unavailable" in err_data["incomplete_reasons"]
                 assert "secret_pass" not in err_text
+
+
+@pytest.mark.asyncio
+async def test_mcp_listing_tools_and_scratchpad_keep_fast_embedder_cold():
+    factory_calls: list[str] = []
+
+    class _FakeModel:
+        embedding_size = 384
+
+        def embed(self, docs):
+            for _ in docs:
+                yield [0.0] * 384
+
+    def factory(model_name: str):
+        factory_calls.append(model_name)
+        return _FakeModel()
+
+    cold_embedder = FastEmbedder(model_factory=factory)
+    server = create_cortex_mcp_server(embedder=cold_embedder)
+
+    async with create_connected_server_and_client_session(server._mcp_server) as client:
+        tools = await client.list_tools()
+        assert len(tools.tools) == 6
+        scratchpad = await client.call_tool(
+            "cortex_update_scratchpad",
+            {"session_id": "sess_cold", "active_goal": "stay cold"},
+        )
+        assert scratchpad.isError is False
+
+    assert cold_embedder.is_loaded is False
+    assert factory_calls == []
+
+
+@pytest.mark.asyncio
+async def test_initialize_memory_schema_prepares_embedder_before_lock_and_backfill():
+    events: list[str] = []
+
+    class _FakeModel:
+        embedding_size = 384
+
+        def embed(self, docs):
+            for _ in docs:
+                yield [0.0] * 384
+
+    def factory(model_name: str):
+        events.append("embedder.load")
+        return _FakeModel()
+
+    cold_embedder = FastEmbedder(model_factory=factory)
+
+    class _FakeConn:
+        async def close(self, timeout=10):
+            events.append("pg.close")
+
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def fake_advisory_lock(_conn):
+        assert cold_embedder.is_loaded is True
+        events.append("pg.lock.enter")
+        try:
+            yield
+        finally:
+            events.append("pg.lock.exit")
+
+    async def fake_connect(_url, timeout=10):
+        assert cold_embedder.is_loaded is True
+        events.append("pg.connect")
+        return _FakeConn()
+
+    class _FakeGraphStore:
+        async def initialize_schema(self):
+            assert cold_embedder.is_loaded is True
+            events.append("neo4j.initialize_schema")
+
+        async def backfill_embeddings(self, embedder):
+            assert embedder is cold_embedder
+            assert cold_embedder.is_loaded is True
+            events.append("neo4j.backfill")
+
+    with patch("cortex.mcp.server.asyncpg.connect", side_effect=fake_connect), \
+         patch("cortex.mcp.server.postgres_advisory_lock", side_effect=fake_advisory_lock):
+        await _initialize_memory_schema("postgresql://unused", _FakeGraphStore(), cold_embedder)
+
+    assert events == [
+        "embedder.load",
+        "pg.connect",
+        "pg.lock.enter",
+        "neo4j.initialize_schema",
+        "neo4j.backfill",
+        "pg.lock.exit",
+        "pg.close",
+    ]

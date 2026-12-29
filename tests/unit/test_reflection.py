@@ -23,6 +23,7 @@ from cortex.engine.consolidation_daemon import ConsolidationDaemon
 from cortex.engine.reflection import (
     AnthropicReflectionProvider,
     DEFAULT_REFLECTION_TIMEOUT_SECONDS,
+    REFLECTION_SYSTEM_PROMPT,
     ReflectionValidationError,
     build_reflection_provider,
     capture_reflection_usage,
@@ -574,3 +575,54 @@ async def test_capture_reflection_usage_isolates_concurrent_tasks():
     )
     assert [u.input_tokens for u in c1] == [11]
     assert [u.input_tokens for u in c2] == [22]
+
+
+def test_reflection_prompt_and_parser_reserve_embedding_model():
+    assert "embedding_model" in REFLECTION_SYSTEM_PROMPT
+    ep = _make_episode(event_id=UUID("00000000-0000-0000-0000-000000000099"))
+
+    node_payload = json.dumps(
+        [
+            {
+                "event_id": str(ep.event_id),
+                "instructions": [
+                    {
+                        "action": "ADD",
+                        "target_type": "NODE",
+                        "node_data": {
+                            "id": "src/a.py",
+                            "name": "a.py",
+                            "labels": ["CodeEntity"],
+                            "properties": {"embedding_model": "fake-model"},
+                        },
+                        "reasoning": "spoof node embedding_model",
+                    }
+                ],
+            }
+        ]
+    )
+    with pytest.raises(ReflectionValidationError, match="embedding_model"):
+        parse_reflection_response(node_payload, [ep])
+
+    rel_payload = json.dumps(
+        [
+            {
+                "event_id": str(ep.event_id),
+                "instructions": [
+                    {
+                        "action": "ADD",
+                        "target_type": "RELATIONSHIP",
+                        "relationship_data": {
+                            "source_id": "src/a.py",
+                            "target_id": "src/b.py",
+                            "rel_type": "DEPENDS_ON",
+                            "properties": {"embedding_model": "fake-model"},
+                        },
+                        "reasoning": "spoof relationship embedding_model",
+                    }
+                ],
+            }
+        ]
+    )
+    with pytest.raises(ReflectionValidationError, match="embedding_model"):
+        parse_reflection_response(rel_payload, [ep])

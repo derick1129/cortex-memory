@@ -17,6 +17,7 @@ from cortex.core.models import (
     ReconciliationInstruction,
 )
 from cortex.engine.consolidation_daemon import ConsolidationDaemon, ConsolidationResult
+from cortex.engine.embeddings import EmbeddingError, FastEmbedder
 from cortex.engine.reflection import (
     ReflectionUsage,
     ReflectionValidationError,
@@ -930,3 +931,129 @@ async def test_daemon_marks_unavailable_usage_and_failures_incomplete():
     assert s3["batch_failures"] == 1
     assert s3["input_tokens"] is None
     assert "consolidation_call_failed" in s3["incomplete_reasons"]
+
+
+@pytest.mark.asyncio
+async def test_daemon_prepares_cold_fast_embedder_outside_claim_and_graph_write():
+    events: list[str] = []
+    factory_calls: list[str] = []
+
+    class _FakeModel:
+        embedding_size = 4
+
+        def embed(self, docs):
+            for _ in docs:
+                yield [0.1, 0.2, 0.3, 0.4]
+
+    def factory(model_name: str):
+        events.append("embedder.load")
+        factory_calls.append(model_name)
+        return _FakeModel()
+
+    embedder = FastEmbedder(model_name="test/fake-4d", dimension=4, model_factory=factory)
+    assert embedder.is_loaded is False
+
+    ep1 = _make_ep(
+        "00000000-0000-0000-0000-000000000071",
+        datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc),
+    )
+    ep2 = _make_ep(
+        "00000000-0000-0000-0000-000000000072",
+        datetime(2026, 12, 30, 12, 1, tzinfo=timezone.utc),
+    )
+    base_pg = _FakePostgresStore([ep1, ep2])
+
+    class _TrackingPg:
+        @asynccontextmanager
+        async def claim_batch(self, limit: int = 25, session_id: str | None = None):
+            assert embedder.is_loaded is True
+            events.append("pg.claim")
+            async with base_pg.claim_batch(limit=limit, session_id=session_id) as batch:
+                yield batch
+
+    class _TrackingNeo4j:
+        def __init__(self):
+            self.receipts: set[UUID] = set()
+
+        async def applied_episode_ids(self, event_ids):
+            assert embedder.is_loaded is True
+            events.append("neo4j.applied_episode_ids")
+            return {eid for eid in event_ids if eid in self.receipts}
+
+        async def apply_episode_reconciliations(self, episodes, results, *, embedder=None):
+            assert embedder is not None and embedder.is_loaded is True
+            events.append("neo4j.apply")
+            self.receipts.update(ep.event_id for ep in episodes)
+            return {"added": 1, "updated": 0, "invalidated": 0, "noop": 0}
+
+    daemon = ConsolidationDaemon(
+        postgres_store=_TrackingPg(),
+        neo4j_store=_TrackingNeo4j(),
+        embedder=embedder,
+    )
+
+    assert await daemon.run_cycle(limit=1) == 1
+    assert await daemon.run_cycle(limit=1) == 1
+    assert factory_calls == ["test/fake-4d"]
+    assert events == [
+        "embedder.load",
+        "pg.claim",
+        "neo4j.applied_episode_ids",
+        "neo4j.apply",
+        "pg.claim",
+        "neo4j.applied_episode_ids",
+        "neo4j.apply",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_daemon_skips_claim_and_graph_write_when_embedder_prepare_fails():
+    secret = "EPISODE_SECRET_DO_NOT_LEAK"
+    attempts = 0
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    def failing_factory(model_name: str):
+        nonlocal attempts
+        attempts += 1
+        raise RuntimeError(f"network down: {secret}")
+
+    embedder = FastEmbedder(
+        model_name="test/fake-4d",
+        dimension=4,
+        model_factory=failing_factory,
+        prepare_max_attempts=2,
+        prepare_retry_initial_delay_seconds=0.0,
+        prepare_retry_max_delay_seconds=0.0,
+        sleep=no_sleep,
+    )
+
+    claim_called = False
+
+    class _TrackingPg:
+        @asynccontextmanager
+        async def claim_batch(self, limit: int = 25, session_id: str | None = None):
+            nonlocal claim_called
+            claim_called = True
+            yield _FakeBatch([])
+
+    mock_neo4j = AsyncMock()
+    daemon = ConsolidationDaemon(
+        postgres_store=_TrackingPg(),
+        neo4j_store=mock_neo4j,
+        embedder=embedder,
+    )
+
+    with pytest.raises(EmbeddingError) as exc_info:
+        await daemon.consolidate_batch(limit=5)
+
+    assert attempts == 2
+    assert claim_called is False
+    mock_neo4j.applied_episode_ids.assert_not_called()
+    mock_neo4j.apply_episode_reconciliations.assert_not_called()
+    assert secret not in str(exc_info.value)
+    snap = daemon.telemetry.snapshot(pending_episodes=1, pending_scope="process")
+    assert snap["batch_failures"] == 1
+    assert snap["in_flight_calls"] == 0
+    assert snap["telemetry_status"] == "incomplete"

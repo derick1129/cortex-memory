@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import threading
 import time
 from collections.abc import Iterable
@@ -11,6 +12,7 @@ from cortex.engine.embeddings import (
     EmbeddingError,
     FastEmbedder,
     build_embedder,
+    prepare_embedder,
 )
 
 
@@ -343,3 +345,238 @@ def test_build_embedder_rejects_invalid_override_from_mutated_config():
     config = CortexConfig().model_copy(update={"embedding_dimension": 1536})
     with pytest.raises(EmbeddingDimensionError, match="384.*1536"):
         build_embedder(config)
+
+
+@pytest.mark.asyncio
+async def test_embedder_prepare_is_idempotent_offloaded_and_skips_embed():
+    event_loop_thread = threading.get_ident()
+    load_threads: list[int] = []
+    fake = _DeterministicFakeModel({"a": [1.0, 2.0, 3.0, 4.0]}, embedding_size=4)
+
+    def factory(model_name: str):
+        load_threads.append(threading.get_ident())
+        return fake
+
+    embedder = FastEmbedder(model_name="test/fake-4d", dimension=4, model_factory=factory)
+
+    assert embedder.is_loaded is False
+    await embedder.prepare()
+    assert embedder.is_loaded is True
+    assert len(load_threads) == 1
+    assert load_threads[0] != event_loop_thread
+    assert fake.calls == []
+
+    # Repeated and concurrent prepare() calls remain idempotent no-ops.
+    await asyncio.gather(embedder.prepare(), embedder.prepare(), embedder.prepare())
+    assert len(load_threads) == 1
+    assert fake.calls == []
+
+    # Subsequent embed() reuses the prepared model without reloading.
+    vectors = await embedder.embed(["a"])
+    assert vectors == [[1.0, 2.0, 3.0, 4.0]]
+    assert len(load_threads) == 1
+
+
+@pytest.mark.asyncio
+async def test_embedder_prepare_retries_bounded_with_backoff_and_no_payload_leak(caplog):
+    attempts = 0
+    delays: list[float] = []
+    secret = "TOP_SECRET_FACTORY_PAYLOAD"
+    fake = _DeterministicFakeModel(embedding_size=4)
+
+    async def fake_sleep(seconds: float) -> None:
+        delays.append(seconds)
+
+    def flaky_factory(model_name: str):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise RuntimeError(f"download failed: {secret}")
+        return fake
+
+    embedder = FastEmbedder(
+        model_name="test/fake-4d",
+        dimension=4,
+        model_factory=flaky_factory,
+        prepare_max_attempts=3,
+        prepare_retry_initial_delay_seconds=0.25,
+        prepare_retry_max_delay_seconds=0.4,
+        sleep=fake_sleep,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="cortex.engine.embeddings"):
+        await embedder.prepare()
+
+    assert attempts == 3
+    assert delays == [0.25, 0.4]
+    assert embedder.is_loaded is True
+    assert secret not in caplog.text
+    assert "RuntimeError" in caplog.text
+
+    # Exhausted retries raise payload-free EmbeddingError without leaking factory message.
+    caplog.clear()
+    fail_delays: list[float] = []
+    fail_attempts = 0
+
+    async def fail_sleep(seconds: float) -> None:
+        fail_delays.append(seconds)
+
+    def always_fail(model_name: str):
+        nonlocal fail_attempts
+        fail_attempts += 1
+        raise RuntimeError(f"boom {secret}")
+
+    failing = FastEmbedder(
+        model_name="test/fake-4d",
+        dimension=4,
+        model_factory=always_fail,
+        prepare_max_attempts=3,
+        prepare_retry_initial_delay_seconds=0.1,
+        prepare_retry_max_delay_seconds=1.0,
+        sleep=fail_sleep,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="cortex.engine.embeddings"):
+        with pytest.raises(EmbeddingError) as exc_info:
+            await failing.prepare()
+
+    assert fail_attempts == 3
+    assert fail_delays == [0.1, 0.2]
+    assert failing.is_loaded is False
+    assert secret not in str(exc_info.value)
+    assert exc_info.value.__context__ is None or exc_info.value.__suppress_context__ is True
+    assert secret not in caplog.text
+    assert "RuntimeError" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_embedder_prepare_does_not_retry_dimension_mismatch_or_cancel():
+    dim_attempts = 0
+    delays: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        delays.append(seconds)
+
+    def wrong_dim_factory(model_name: str):
+        nonlocal dim_attempts
+        dim_attempts += 1
+        return _DeterministicFakeModel(embedding_size=512)
+
+    embedder = FastEmbedder(
+        model_name="BAAI/bge-small-en-v1.5",
+        model_factory=wrong_dim_factory,
+        prepare_max_attempts=3,
+        sleep=fake_sleep,
+    )
+    with pytest.raises(EmbeddingDimensionError, match="384.*512"):
+        await embedder.prepare()
+    assert dim_attempts == 1
+    assert delays == []
+    assert embedder.is_loaded is False
+
+    # Cancellation during retry sleep propagates immediately.
+    cancel_attempts = 0
+    sleeping = asyncio.Event()
+
+    async def cancellable_sleep(seconds: float) -> None:
+        sleeping.set()
+        await asyncio.Event().wait()
+
+    def failing_factory(model_name: str):
+        nonlocal cancel_attempts
+        cancel_attempts += 1
+        raise RuntimeError("transient")
+
+    cancellable = FastEmbedder(
+        model_name="test/fake-4d",
+        dimension=4,
+        model_factory=failing_factory,
+        prepare_max_attempts=5,
+        prepare_retry_initial_delay_seconds=1.0,
+        prepare_retry_max_delay_seconds=5.0,
+        sleep=cancellable_sleep,
+    )
+    task = asyncio.create_task(cancellable.prepare())
+    await asyncio.wait_for(sleeping.wait(), timeout=2.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cancel_attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_embedder_prepare_concurrent_first_use_loads_once():
+    load_count = 0
+    count_lock = threading.Lock()
+    load_started = threading.Event()
+    release_load = threading.Event()
+    fake = _DeterministicFakeModel({"x": [1.0, 0.0, 0.0, 0.0]}, embedding_size=4)
+
+    def factory(model_name: str):
+        nonlocal load_count
+        with count_lock:
+            load_count += 1
+        load_started.set()
+        release_load.wait(timeout=2.0)
+        return fake
+
+    embedder = FastEmbedder(model_name="test/fake-4d", dimension=4, model_factory=factory)
+
+    prep_task = asyncio.create_task(embedder.prepare())
+    assert await asyncio.to_thread(load_started.wait, 2.0)
+    embed_task = asyncio.create_task(embedder.embed(["x"]))
+    await asyncio.sleep(0.02)
+    release_load.set()
+
+    await prep_task
+    vectors = await embed_task
+    assert load_count == 1
+    assert vectors == [[1.0, 0.0, 0.0, 0.0]]
+
+
+def test_embedder_validates_prepare_retry_options():
+    with pytest.raises(ValueError, match="prepare_max_attempts"):
+        FastEmbedder(model_name="test/fake-4d", dimension=4, prepare_max_attempts=0)
+    with pytest.raises(ValueError, match="prepare_max_attempts"):
+        FastEmbedder(model_name="test/fake-4d", dimension=4, prepare_max_attempts=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="prepare_retry_initial_delay_seconds"):
+        FastEmbedder(
+            model_name="test/fake-4d",
+            dimension=4,
+            prepare_retry_initial_delay_seconds=-0.1,
+        )
+    with pytest.raises(ValueError, match="prepare_retry_max_delay_seconds"):
+        FastEmbedder(
+            model_name="test/fake-4d",
+            dimension=4,
+            prepare_retry_initial_delay_seconds=2.0,
+            prepare_retry_max_delay_seconds=1.0,
+        )
+
+
+@pytest.mark.asyncio
+async def test_prepare_embedder_helper_handles_optional_hooks():
+    await prepare_embedder(None)
+
+    class _NoPrepare:
+        model_name = "fake"
+        dimension = 4
+
+        async def embed(self, texts):
+            return [[0.0] * 4 for _ in texts]
+
+    await prepare_embedder(_NoPrepare())
+
+    called: list[str] = []
+
+    class _AsyncPrepare(_NoPrepare):
+        async def prepare(self):
+            called.append("async")
+
+    class _SyncPrepare(_NoPrepare):
+        def prepare(self):
+            called.append("sync")
+
+    await prepare_embedder(_AsyncPrepare())
+    await prepare_embedder(_SyncPrepare())
+    assert called == ["async", "sync"]

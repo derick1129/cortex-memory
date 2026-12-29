@@ -16,7 +16,7 @@ from cortex.core.models import (
     ReconciliationAction,
     ReconciliationInstruction,
 )
-from cortex.engine.embeddings import Embedder
+from cortex.engine.embeddings import Embedder, prepare_embedder
 from cortex.engine.reflection import (
     DEFAULT_REFLECTION_TIMEOUT_SECONDS,
     REFLECTION_SYSTEM_PROMPT,
@@ -409,6 +409,8 @@ class ConsolidationDaemon:
         self.telemetry.begin_call(trigger)
         provider_failed = False
         try:
+            if self.embedder is not None:
+                await prepare_embedder(self.embedder)
             async with self.pg.claim_batch(limit=limit, session_id=session_id) as batch:
                 if not batch.episodes:
                     return ConsolidationResult(
