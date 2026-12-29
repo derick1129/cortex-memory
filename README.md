@@ -15,19 +15,19 @@ The engine runs **100% locally on your machine** using Docker (PostgreSQL 16 + N
 CortexMemory separates memory into **4 distinct tiers** coordinated across two asynchronous pathways:
 
 ### The Dual Pathways
-1. **The Hot Path (Sub-Second Interaction):**
-   - Every tool call, error, and diff is logged non-blockingly to **PostgreSQL (Tier 2)** in < 5ms.
+1. **The Hot Path:**
+   - Every tool call, error, and diff is logged non-blockingly to **PostgreSQL (Tier 2)**.
    - When the agent queries memory, the **Cognitive Memory Router** blends active scratchpad state (Tier 1), dense vector retrieval (Tier 3), and bi-temporal graph traversals (Tier 4) via **Reciprocal Rank Fusion (RRF)**:
      $$RRF(d) = \sum_{m \in \{\text{vector}, \text{graph}, \text{episodic}\}} \frac{w_m}{k + \text{rank}_m(d)}$$
    - A **Token Budgeter** packs the top ranked facts into a lean Markdown injection capped at 2,500 tokens.
 
 2. **The Sleep-Cycle Consolidation Path (Background Reflection):**
    - An `AFTER INSERT` trigger on PostgreSQL fires `pg_notify('new_episode_channel')`.
-   - The background daemon wakes reactively (no polling) and claims unconsolidated batches using `SELECT ... FOR UPDATE SKIP LOCKED`.
-   - It distills raw events through a lightweight reflection model (Claude 3.5 Haiku, Gemini Flash, or local Ollama) into **4 atomic operations**:
-     - `ADD`: Inserts a new entity or dependency edge (`valid_from = now(), valid_to = null`).
+   - With reflection enabled, the daemon wakes on notifications or a 30 second fallback and claims unconsolidated batches using `SELECT ... FOR UPDATE SKIP LOCKED`.
+   - It distills raw events through the configured Anthropic reflection model into **4 atomic operations**:
+     - `ADD`: Inserts a new entity or dependency edge (`valid_from = episode.valid_time, valid_to = null`).
      - `UPDATE`: Refreshes properties or bumps confidence scores.
-     - `DELETE`: Sets `valid_to = now()` on superseded relationships (soft invalidation).
+     - `DELETE`: Sets `valid_to = episode.valid_time` on superseded relationships (soft invalidation).
      - `NOOP`: Discards transient noise (e.g. `ls`, exploratory file reads).
    - Updates are committed to Neo4j, and episodes are marked `consolidated = true`.
 
@@ -85,18 +85,9 @@ CortexMemory maps cognitive memory to computer storage tiers (Registers $\righta
 
 ---
 
-### Quantitative Benchmark: Flat Context vs. CortexMemory
+### Benchmark Protocol
 
-Measured over a 50-turn refactoring task:
-
-| Metric | Flat Context (Native Agent) | CortexMemory Engine | Difference / Advantage |
-| :--- | :--- | :--- | :--- |
-| **Cumulative Tokens** | ~3,380,000 tokens | ~600,000 tokens | **-82.2% token reduction** |
-| **Prompt Latency (p95)** | 3.8s – 7.2s (huge KV-cache) | 0.8s – 1.4s (lean 10k prompt) | **~75% faster responses** |
-| **Amnesia Events** | Multiple auto-compactions | 0 amnesia events | **100% deterministic recall** |
-| **Temporal Accuracy** | None (confuses old & new code) | Strict (`[valid_from, valid_to]`) | **Zero temporal hallucinations** |
-| **Error Loop Recovery** | Prone to repeating failed fixes | Instant SHA-256 hash alert | **Loops halted after 1 repeat** |
-| **Dependency Resolution** | Heuristic regex/grep searching | Exact Cypher graph traversal | **True structural awareness** |
+The [50-turn refactor benchmark](benchmarks/README.md) compares a baseline agent with CortexMemory. It records token use, latency, and task checkpoints across paired runs. Live results are pending. The figures in the [original workload model](intent/memory_architecture_deep_dive.md#b-numerical-scenario-50-turn-complex-refactoring-task) are design estimates.
 
 ---
 
@@ -130,6 +121,10 @@ uv run pytest
 *(Runs the 42 unit and integration tests across storage tiers, hashing, RRF, and FastMCP tools).*
 
 ---
+
+### Enable background reflection
+
+Set `CORTEX_LLM_PROVIDER=anthropic`, `CORTEX_LLM_MODEL` to the model you want to use, and `CORTEX_LLM_API_KEY` before starting the MCP server. This opts in to sending recorded episode payloads, which can contain source code and tool output, to Anthropic. With reflection disabled, the manual consolidation tool can still record file and commit entities.
 
 ## Agent Integration (FastMCP)
 
