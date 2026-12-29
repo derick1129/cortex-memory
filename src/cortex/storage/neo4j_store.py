@@ -1,10 +1,13 @@
 """Neo4j Knowledge Graph and Native Vector Store implementation for Cortex Memory."""
 
+import asyncio
+from collections import deque
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Sequence
+import math
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from uuid import UUID
 
-from neo4j import AsyncDriver, AsyncGraphDatabase
+from neo4j import AsyncDriver, AsyncGraphDatabase, unit_of_work
 
 from cortex.core.models import (
     ALLOWED_NODE_LABELS,
@@ -28,10 +31,123 @@ class MissingGraphEndpointError(ValueError):
     """Raised when a graph mutation references a node or active relationship that does not exist."""
 
 
+DEFAULT_TX_TIMEOUT = 10.0
+DEPENDENCY_LOCK_ID = "__cortex_depends_on_lock__"
+
+
+def _validate_timeout(timeout: float) -> float:
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        raise ValueError(f"timeout must be a positive finite number, got {timeout!r}")
+    return float(timeout)
+
+
 def _to_utc_iso(dt: datetime) -> str:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc).isoformat()
     return dt.astimezone(timezone.utc).isoformat()
+
+
+def _parse_iso_utc(value: str) -> datetime:
+    dt = datetime.fromisoformat(value)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _intersect_intervals(
+    a_start: datetime,
+    a_end: Optional[datetime],
+    b_start: datetime,
+    b_end: Optional[datetime],
+) -> Optional[Tuple[datetime, Optional[datetime]]]:
+    start = a_start if a_start >= b_start else b_start
+    if a_end is None:
+        end = b_end
+    elif b_end is None:
+        end = a_end
+    else:
+        end = a_end if a_end <= b_end else b_end
+    if end is not None and start >= end:
+        return None
+    return start, end
+
+
+def _interval_contains(
+    outer_start: datetime,
+    outer_end: Optional[datetime],
+    inner_start: datetime,
+    inner_end: Optional[datetime],
+) -> bool:
+    if outer_start > inner_start:
+        return False
+    if outer_end is None:
+        return True
+    if inner_end is None:
+        return False
+    return inner_end <= outer_end
+
+
+def _has_overlapping_dependency_path(
+    edges: Sequence[Dict[str, Any]],
+    start_node: str,
+    goal_node: str,
+    new_start: datetime,
+    new_end: Optional[datetime],
+) -> bool:
+    """Return True iff a directed DEPENDS_ON path from start_node to goal_node shares a non-empty [start, end) overlap with [new_start, new_end)."""
+    adjacency: Dict[str, List[Tuple[str, datetime, Optional[datetime]]]] = {}
+    for edge in edges:
+        src = edge.get("source_id")
+        dst = edge.get("target_id")
+        raw_start = edge.get("valid_from")
+        raw_end = edge.get("valid_to")
+        if src is None or dst is None or raw_start is None:
+            continue
+        edge_start = _parse_iso_utc(str(raw_start))
+        edge_end = _parse_iso_utc(str(raw_end)) if raw_end is not None else None
+        if _intersect_intervals(new_start, new_end, edge_start, edge_end) is None:
+            continue
+        adjacency.setdefault(str(src), []).append((str(dst), edge_start, edge_end))
+
+    if start_node not in adjacency:
+        return False
+
+    seen: Dict[str, List[Tuple[datetime, Optional[datetime]]]] = {
+        start_node: [(new_start, new_end)]
+    }
+    queue: deque[Tuple[str, datetime, Optional[datetime]]] = deque(
+        [(start_node, new_start, new_end)]
+    )
+
+    while queue:
+        cur, ov_start, ov_end = queue.popleft()
+        for nxt, edge_start, edge_end in adjacency.get(cur, ()):
+            overlap = _intersect_intervals(ov_start, ov_end, edge_start, edge_end)
+            if overlap is None:
+                continue
+            if nxt == goal_node:
+                return True
+            ns, ne = overlap
+            existing = seen.get(nxt)
+            if existing and any(_interval_contains(ps, pe, ns, ne) for ps, pe in existing):
+                continue
+            if existing:
+                seen[nxt] = [
+                    (ps, pe)
+                    for ps, pe in existing
+                    if not _interval_contains(ns, ne, ps, pe)
+                ]
+                seen[nxt].append((ns, ne))
+            else:
+                seen[nxt] = [(ns, ne)]
+            queue.append((nxt, ns, ne))
+
+    return False
 
 
 def _validate_properties_map(props: Dict[str, Any]) -> Dict[str, Any]:
@@ -46,11 +162,19 @@ def _validate_properties_map(props: Dict[str, Any]) -> Dict[str, Any]:
 class Neo4jGraphStore:
     """Tier 3 (Vector) & Tier 4 (Knowledge Graph) Neo4j Storage Engine."""
 
-    def __init__(self, uri: str, user: str, password: str, embedding_dim: int = 1536) -> None:
+    def __init__(
+        self,
+        uri: str,
+        user: str,
+        password: str,
+        embedding_dim: int = 1536,
+        tx_timeout: float = DEFAULT_TX_TIMEOUT,
+    ) -> None:
         self.uri = uri
         self.user = user
         self.password = password
         self.embedding_dim = embedding_dim
+        self.tx_timeout = _validate_timeout(tx_timeout)
         self._driver: Optional[AsyncDriver] = None
 
     async def connect(self) -> None:
@@ -70,6 +194,8 @@ class Neo4jGraphStore:
         queries = [
             "CREATE CONSTRAINT unique_code_entity IF NOT EXISTS FOR (e:CodeEntity) REQUIRE e.id IS UNIQUE;",
             "CREATE CONSTRAINT unique_decision IF NOT EXISTS FOR (d:ArchitecturalDecision) REQUIRE d.id IS UNIQUE;",
+            "CREATE CONSTRAINT unique_episode_receipt IF NOT EXISTS FOR (r:EpisodeReceipt) REQUIRE r.event_id IS UNIQUE;",
+            "CREATE CONSTRAINT unique_dependency_lock IF NOT EXISTS FOR (l:DependencyLock) REQUIRE l.id IS UNIQUE;",
             f"""
             CREATE VECTOR INDEX entity_embeddings IF NOT EXISTS
             FOR (e:CodeEntity) ON (e.embedding)
@@ -192,12 +318,37 @@ class Neo4jGraphStore:
             result = await session.run(cypher, entity_id=entity_id, t_check=t_check)
             return await result.data()
 
+    async def applied_episode_ids(self, event_ids: Sequence[UUID]) -> Set[UUID]:
+        """Return the subset of event_ids that already have committed Neo4j receipts."""
+        assert self._driver is not None, "Neo4j driver is not connected."
+        unique_ids = list(dict.fromkeys(str(eid) for eid in event_ids))
+        if not unique_ids:
+            return set()
+
+        cypher = """
+        MATCH (rc:EpisodeReceipt)
+        WHERE rc.event_id IN $event_ids
+        RETURN rc.event_id AS event_id
+        """
+
+        @unit_of_work(timeout=self.tx_timeout)
+        async def _read_receipts(tx: Any) -> Set[UUID]:
+            res = await tx.run(cypher, event_ids=unique_ids)
+            records = await res.data()
+            return {UUID(str(rec["event_id"])) for rec in records}
+
+        async with self._driver.session() as session:
+            return await asyncio.wait_for(
+                session.execute_read(_read_receipts),
+                timeout=self.tx_timeout,
+            )
+
     async def apply_episode_reconciliations(
         self,
         episodes: Sequence[EpisodicEvent],
         results: Sequence[EpisodeReconciliation],
     ) -> Dict[str, int]:
-        """Apply a complete batch of episode reconciliations in a single atomic transaction."""
+        """Apply a complete batch of episode reconciliations and receipts in a single atomic transaction."""
         assert self._driver is not None, "Neo4j driver is not connected."
         counts = {"added": 0, "updated": 0, "invalidated": 0, "noop": 0}
         if not episodes and not results:
@@ -223,6 +374,7 @@ class Neo4jGraphStore:
             raise ValueError(f"Missing event_id values in reconciliation results: {missing_str}")
 
         validated_ops: List[tuple[EpisodicEvent, int, ReconciliationInstruction]] = []
+        has_depends_on_mutation = False
         for episode in episodes:
             rec = results_by_id[episode.event_id]
             for inst_index, raw_inst in enumerate(rec.instructions):
@@ -242,14 +394,56 @@ class Neo4jGraphStore:
                         )
                 if inst.rel_type is not None and inst.rel_type not in ALLOWED_RELATIONSHIP_TYPES:
                     raise ValueError(f"Unapproved relationship type: {inst.rel_type}")
+                if (
+                    inst.target_type == "RELATIONSHIP"
+                    and inst.action != ReconciliationAction.NOOP
+                ):
+                    effective_rel_type = (
+                        inst.rel_type
+                        if inst.rel_type is not None
+                        else (inst.relationship_data.rel_type if inst.relationship_data else None)
+                    )
+                    if effective_rel_type == "DEPENDS_ON":
+                        has_depends_on_mutation = True
                 validated_ops.append((episode, inst_index, inst))
 
         recorded_at = datetime.now(timezone.utc).isoformat()
+        episode_id_strings = [str(eid) for eid in expected_ids]
 
+        @unit_of_work(timeout=self.tx_timeout)
         async def _apply_batch(tx: Any) -> Dict[str, int]:
             tx_counts = {"added": 0, "updated": 0, "invalidated": 0, "noop": 0}
+
+            # Serialize all DEPENDS_ON mutations across concurrent writer transactions.
+            # Acquiring this exclusive write lock before reading existing receipts or edges
+            # prevents write-skew cycles and avoids lock-order deadlocks.
+            if has_depends_on_mutation:
+                await tx.run(
+                    "MERGE (lock:DependencyLock {id: $lock_id})\n"
+                    "SET lock.version = coalesce(lock.version, 0) + 1\n"
+                    "RETURN lock.version AS version",
+                    lock_id=DEPENDENCY_LOCK_ID,
+                )
+
+            # Re-check receipts inside the write transaction to guard against races/replays.
+            receipt_res = await tx.run(
+                "MATCH (rc:EpisodeReceipt)\n"
+                "WHERE rc.event_id IN $event_ids\n"
+                "RETURN rc.event_id AS event_id",
+                event_ids=episode_id_strings,
+            )
+            already_applied = {
+                UUID(str(rec["event_id"])) for rec in await receipt_res.data()
+            }
+            pending_episodes = [ep for ep in episodes if ep.event_id not in already_applied]
+            if not pending_episodes:
+                return tx_counts
+
             for episode, inst_index, inst in validated_ops:
+                if episode.event_id in already_applied:
+                    continue
                 event_time = _to_utc_iso(episode.valid_time)
+                event_dt = _parse_iso_utc(event_time)
 
                 if inst.action == ReconciliationAction.NOOP:
                     tx_counts["noop"] += 1
@@ -351,6 +545,40 @@ class Neo4jGraphStore:
                             f"Self-dependency cycle is not allowed: {rel.source_id}"
                         )
                     props = _validate_properties_map(rel.properties)
+
+                    if rel_type == "DEPENDS_ON":
+                        endpoint_res = await tx.run(
+                            "MATCH (from {id: $source_id}), (to {id: $target_id})\n"
+                            "RETURN 1 AS ok",
+                            source_id=rel.source_id,
+                            target_id=rel.target_id,
+                        )
+                        if await endpoint_res.single() is None:
+                            raise MissingGraphEndpointError(
+                                f"Missing endpoint for {rel_type}: {rel.source_id} -> {rel.target_id}"
+                            )
+
+                        edges_res = await tx.run(
+                            "MATCH (u)-[r:DEPENDS_ON]->(v)\n"
+                            "WHERE r.valid_from IS NOT NULL\n"
+                            "  AND (r.valid_to IS NULL OR datetime(r.valid_to) > datetime($valid_from))\n"
+                            "RETURN u.id AS source_id, v.id AS target_id,\n"
+                            "       r.valid_from AS valid_from, r.valid_to AS valid_to",
+                            valid_from=event_time,
+                        )
+                        existing_edges = await edges_res.data()
+                        if _has_overlapping_dependency_path(
+                            existing_edges,
+                            start_node=rel.target_id,
+                            goal_node=rel.source_id,
+                            new_start=event_dt,
+                            new_end=None,
+                        ):
+                            raise DependencyCycleError(
+                                f"Adding DEPENDS_ON {rel.source_id} -> {rel.target_id} "
+                                "creates a temporally overlapping cycle."
+                            )
+
                     cypher = (
                         "MATCH (from {id: $source_id}), (to {id: $target_id})\n"
                         f"CREATE (from)-[r:{rel_type} {{\n"
@@ -378,38 +606,6 @@ class Neo4jGraphStore:
                         raise MissingGraphEndpointError(
                             f"Missing endpoint for {rel_type}: {rel.source_id} -> {rel.target_id}"
                         )
-
-                    if rel_type == "DEPENDS_ON":
-                        cycle_cypher = (
-                            "MATCH path = (to {id: $target_id})-[:DEPENDS_ON*1..10]->(from {id: $source_id})\n"
-                            "WITH reduce(max_start = $valid_from, rel IN relationships(path) |\n"
-                            "         CASE WHEN rel.valid_from > max_start THEN rel.valid_from ELSE max_start END\n"
-                            "     ) AS overlap_start,\n"
-                            "     reduce(min_end = $valid_to, rel IN relationships(path) |\n"
-                            "         CASE\n"
-                            "             WHEN rel.valid_to IS NULL THEN min_end\n"
-                            "             WHEN min_end IS NULL THEN rel.valid_to\n"
-                            "             WHEN rel.valid_to < min_end THEN rel.valid_to\n"
-                            "             ELSE min_end\n"
-                            "         END\n"
-                            "     ) AS overlap_end\n"
-                            "WHERE overlap_end IS NULL OR overlap_start < overlap_end\n"
-                            "RETURN 1 AS cycle_found\n"
-                            "LIMIT 1"
-                        )
-                        cycle_res = await tx.run(
-                            cycle_cypher,
-                            source_id=rel.source_id,
-                            target_id=rel.target_id,
-                            valid_from=event_time,
-                            valid_to=None,
-                        )
-                        if await cycle_res.single() is not None:
-                            raise DependencyCycleError(
-                                f"Adding DEPENDS_ON {rel.source_id} -> {rel.target_id} "
-                                "creates a temporally overlapping cycle."
-                            )
-
                     tx_counts["added"] += 1
                     continue
 
@@ -420,7 +616,11 @@ class Neo4jGraphStore:
                     props = _validate_properties_map(rel.properties)
                     cypher = (
                         f"MATCH (from {{id: $source_id}})-[r:{rel_type}]->(to {{id: $target_id}})\n"
-                        "WHERE r.valid_to IS NULL\n"
+                        "WHERE datetime(r.valid_from) <= datetime($event_time)\n"
+                        "  AND (r.valid_to IS NULL OR datetime(r.valid_to) > datetime($event_time))\n"
+                        "WITH r\n"
+                        "ORDER BY datetime(r.valid_from) DESC, datetime(coalesce(r.recorded_at, r.valid_from)) DESC\n"
+                        "LIMIT 1\n"
                         "SET r.confidence = $confidence,\n"
                         "    r.recorded_at = $recorded_at\n"
                         "SET r += $properties\n"
@@ -430,6 +630,7 @@ class Neo4jGraphStore:
                         cypher,
                         source_id=rel.source_id,
                         target_id=rel.target_id,
+                        event_time=event_time,
                         confidence=rel.confidence,
                         recorded_at=recorded_at,
                         properties=props,
@@ -449,9 +650,15 @@ class Neo4jGraphStore:
                     source_id = inst.source_id if inst.source_id is not None else (rel.source_id if rel else "")
                     target_id = inst.target_id if inst.target_id is not None else (rel.target_id if rel else "")
                     rel_type = inst.rel_type if inst.rel_type is not None else (rel.rel_type if rel else "")
+                    # Closing an edge whose valid_from equals invalid_time yields an empty
+                    # half-open interval [T, T): preserved in the graph, inactive at all timestamps.
                     cypher = (
                         f"MATCH (from {{id: $source_id}})-[r:{rel_type}]->(to {{id: $target_id}})\n"
-                        "WHERE r.valid_to IS NULL AND r.valid_from <= $invalid_time\n"
+                        "WHERE datetime(r.valid_from) <= datetime($invalid_time)\n"
+                        "  AND (r.valid_to IS NULL OR datetime(r.valid_to) > datetime($invalid_time))\n"
+                        "WITH r\n"
+                        "ORDER BY datetime(r.valid_from) DESC, datetime(coalesce(r.recorded_at, r.valid_from)) DESC\n"
+                        "LIMIT 1\n"
                         "SET r.valid_to = $invalid_time,\n"
                         "    r.recorded_at = $recorded_at\n"
                         "RETURN count(r) AS updated_count"
@@ -467,7 +674,21 @@ class Neo4jGraphStore:
                     tx_counts["invalidated"] += int(record["updated_count"] if record else 0)
                     continue
 
+            # Persist receipts atomically with graph effects, including NOOP and empty episodes.
+            for episode in pending_episodes:
+                await tx.run(
+                    "CREATE (rc:EpisodeReceipt {\n"
+                    "    event_id: $event_id,\n"
+                    "    applied_at: $applied_at\n"
+                    "})",
+                    event_id=str(episode.event_id),
+                    applied_at=recorded_at,
+                )
+
             return tx_counts
 
         async with self._driver.session() as session:
-            return await session.execute_write(_apply_batch)
+            return await asyncio.wait_for(
+                session.execute_write(_apply_batch),
+                timeout=self.tx_timeout,
+            )

@@ -1,10 +1,14 @@
+import asyncio
+from dataclasses import dataclass
 import json
+import math
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Mapping, Optional
 from uuid import UUID
 
 from cortex.config import CortexConfig
 from cortex.core.models import (
+    EpisodeReconciliation,
     EpisodicEvent,
     EventType,
     GraphNode,
@@ -13,6 +17,7 @@ from cortex.core.models import (
     ReconciliationInstruction,
 )
 from cortex.engine.reflection import (
+    DEFAULT_REFLECTION_TIMEOUT_SECONDS,
     REFLECTION_SYSTEM_PROMPT,
     ReflectionProvider,
     build_reflection_provider,
@@ -22,6 +27,28 @@ from cortex.storage.neo4j_store import Neo4jGraphStore
 from cortex.storage.postgres_store import PostgresEpisodicStore
 
 CONSOLIDATION_PROMPT = REFLECTION_SYSTEM_PROMPT
+DEFAULT_STORE_TIMEOUT_SECONDS = 10.0
+
+
+def _empty_mutation_counts() -> Dict[str, int]:
+    return {"added": 0, "updated": 0, "invalidated": 0, "noop": 0}
+
+
+def _validate_timeout(timeout: float, name: str) -> float:
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        raise ValueError(f"{name} must be a positive finite number, got {timeout!r}")
+    return float(timeout)
+
+
+@dataclass(frozen=True)
+class ConsolidationResult:
+    events_consolidated: int
+    graph_mutations: Dict[str, int]
 
 
 def _record_to_event(record: Mapping[str, Any]) -> EpisodicEvent:
@@ -59,10 +86,14 @@ class ConsolidationDaemon:
         neo4j_store: Neo4jGraphStore,
         config: Optional[CortexConfig] = None,
         reflection_provider: Optional[ReflectionProvider] = None,
+        reflection_timeout: float = DEFAULT_REFLECTION_TIMEOUT_SECONDS,
+        store_timeout: float = DEFAULT_STORE_TIMEOUT_SECONDS,
     ) -> None:
         self.pg = postgres_store
         self.neo4j = neo4j_store
         self.config = config or CortexConfig()
+        self.reflection_timeout = _validate_timeout(reflection_timeout, "reflection_timeout")
+        self.store_timeout = _validate_timeout(store_timeout, "store_timeout")
         if reflection_provider is not None:
             self.reflection_provider: Optional[ReflectionProvider] = reflection_provider
         else:
@@ -87,25 +118,13 @@ class ConsolidationDaemon:
                 counts["added"] += 1
         return counts
 
-    async def run_cycle(self, limit: int = 25) -> int:
-        records = await self.pg.fetch_unconsolidated_batch(limit=limit)
-        if not records:
-            return 0
-
-        episodes = [_record_to_event(r) for r in records]
-        episodes.sort(key=lambda ep: (ep.valid_time, str(ep.event_id)))
-        event_ids: List[UUID] = [ep.event_id for ep in episodes]
-
-        if self.reflection_provider is not None:
-            results = await self.reflection_provider.reflect(episodes)
-            validated = validate_reconciliation_batch(episodes, results)
-            await self.neo4j.apply_episode_reconciliations(episodes, validated)
-            await self.pg.mark_consolidated(event_ids)
-            return len(event_ids)
-
-        # Fallback when reflection provider is disabled: structural extraction only
-        instructions: List[ReconciliationInstruction] = []
+    def _build_structural_reconciliations(
+        self,
+        episodes: List[EpisodicEvent],
+    ) -> List[EpisodeReconciliation]:
+        reconciliations: List[EpisodeReconciliation] = []
         for ep in episodes:
+            instructions: List[ReconciliationInstruction] = []
             target = ep.target_entity
             if target and ep.event_type in (EventType.FILE_EDIT, EventType.GIT_COMMIT):
                 instructions.append(
@@ -121,8 +140,63 @@ class ConsolidationDaemon:
                         reasoning=f"Entity updated in event {ep.event_id}",
                     )
                 )
+            reconciliations.append(
+                EpisodeReconciliation(event_id=ep.event_id, instructions=instructions)
+            )
+        return reconciliations
 
-        if instructions:
-            await self.apply_reconciliation(instructions)
-        await self.pg.mark_consolidated(event_ids)
-        return len(event_ids)
+    async def consolidate_batch(
+        self,
+        limit: int = 25,
+        session_id: Optional[str] = None,
+    ) -> ConsolidationResult:
+        async with self.pg.claim_batch(limit=limit, session_id=session_id) as batch:
+            if not batch.episodes:
+                return ConsolidationResult(
+                    events_consolidated=0,
+                    graph_mutations=_empty_mutation_counts(),
+                )
+
+            episodes = sorted(
+                batch.episodes,
+                key=lambda ep: (ep.valid_time, str(ep.event_id)),
+            )
+            event_ids: List[UUID] = [ep.event_id for ep in episodes]
+
+            already_applied = await asyncio.wait_for(
+                self.neo4j.applied_episode_ids(event_ids),
+                timeout=self.store_timeout,
+            )
+            pending_episodes = [ep for ep in episodes if ep.event_id not in already_applied]
+
+            if pending_episodes:
+                if self.reflection_provider is not None:
+                    results = await asyncio.wait_for(
+                        self.reflection_provider.reflect(pending_episodes),
+                        timeout=self.reflection_timeout,
+                    )
+                    validated = validate_reconciliation_batch(pending_episodes, results)
+                else:
+                    validated = self._build_structural_reconciliations(pending_episodes)
+
+                graph_mutations = await asyncio.wait_for(
+                    self.neo4j.apply_episode_reconciliations(pending_episodes, validated),
+                    timeout=self.store_timeout,
+                )
+                counts = dict(graph_mutations)
+            else:
+                counts = _empty_mutation_counts()
+
+            await asyncio.wait_for(batch.complete(), timeout=self.store_timeout)
+            return ConsolidationResult(
+                events_consolidated=len(episodes),
+                graph_mutations=counts,
+            )
+
+    async def run_cycle(
+        self,
+        limit: int = 25,
+        session_id: Optional[str] = None,
+    ) -> int:
+        result = await self.consolidate_batch(limit=limit, session_id=session_id)
+        return result.events_consolidated

@@ -328,32 +328,22 @@ async def test_reflection_rejects_invalid_output(case_name: str, raw_output: str
         client=_FakeAnthropicClient(handler),
     )
 
-    mock_pg = AsyncMock()
-    mock_pg.fetch_unconsolidated_batch.return_value = [
-        {
-            "event_id": ep1.event_id,
-            "session_id": ep1.session_id,
-            "turn_index": ep1.turn_index,
-            "valid_time": ep1.valid_time,
-            "event_type": ep1.event_type.value,
-            "target_entity": ep1.target_entity,
-            "payload": ep1.payload,
-            "outcome_status": ep1.outcome_status.value,
-            "content_hash": ep1.content_hash,
-        },
-        {
-            "event_id": ep2.event_id,
-            "session_id": ep2.session_id,
-            "turn_index": ep2.turn_index,
-            "valid_time": ep2.valid_time,
-            "event_type": ep2.event_type.value,
-            "target_entity": ep2.target_entity,
-            "payload": ep2.payload,
-            "outcome_status": ep2.outcome_status.value,
-            "content_hash": ep2.content_hash,
-        },
-    ]
+    from contextlib import asynccontextmanager
+
+    complete_mock = AsyncMock()
+
+    class _Batch:
+        episodes = [ep1, ep2]
+        complete = complete_mock
+
+    class _FakePg:
+        @asynccontextmanager
+        async def claim_batch(self, limit=25, session_id=None):
+            yield _Batch()
+
+    mock_pg = _FakePg()
     mock_neo4j = AsyncMock()
+    mock_neo4j.applied_episode_ids.return_value = set()
 
     daemon = ConsolidationDaemon(
         postgres_store=mock_pg,
@@ -368,7 +358,7 @@ async def test_reflection_rejects_invalid_output(case_name: str, raw_output: str
     mock_neo4j.upsert_node.assert_not_called()
     mock_neo4j.create_bi_temporal_relationship.assert_not_called()
     mock_neo4j.invalidate_relationship.assert_not_called()
-    mock_pg.mark_consolidated.assert_not_called()
+    complete_mock.assert_not_awaited()
 
 
 def test_reflection_derives_deterministic_decision_id():
