@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import inspect
 from datetime import datetime, timezone
@@ -163,6 +164,7 @@ class PostgresEpisodicStore:
         self.postgres_url = postgres_url
         self.query_timeout = _validate_timeout(query_timeout)
         self._pool: Optional[asyncpg.Pool] = None
+        self._connect_lock = asyncio.Lock()
 
     @contextlib.asynccontextmanager
     async def _acquire(self) -> AsyncIterator[Any]:
@@ -174,11 +176,9 @@ class PostgresEpisodicStore:
             yield conn
 
     async def connect(self) -> None:
-        if not self._pool:
-            pool = asyncpg.create_pool(self.postgres_url)
-            if inspect.iscoroutine(pool):
-                pool = await pool
-            self._pool = pool
+        async with self._connect_lock:
+            if self._pool is None:
+                self._pool = await asyncpg.create_pool(self.postgres_url)
 
     async def disconnect(self) -> None:
         if self._pool:
