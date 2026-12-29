@@ -53,8 +53,16 @@ async def test_connect_and_disconnect():
     store = PostgresEpisodicStore(postgres_url="postgresql://user:pass@localhost:5432/cortex")
     mock_pool = AsyncMock()
 
-    with patch("asyncpg.create_pool", return_value=mock_pool) as mock_create_pool:
-        await store.connect()
+    class AwaitablePool:
+        def __await__(self):
+            async def initialize():
+                await asyncio.sleep(0)
+                return mock_pool
+
+            return initialize().__await__()
+
+    with patch("asyncpg.create_pool", return_value=AwaitablePool()) as mock_create_pool:
+        await asyncio.gather(store.connect(), store.connect())
         mock_create_pool.assert_called_once_with("postgresql://user:pass@localhost:5432/cortex")
         assert store._pool is mock_pool
 
