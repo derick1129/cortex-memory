@@ -1,0 +1,581 @@
+{
+  "metadata": {
+    "scenario_id": "cortex-refactor-50-turns-v1",
+    "version": "1.0.0",
+    "description": "Synthetic 50-turn billing_ledger refactor revisiting earlier architectural decisions, migrating a superseded tax dependency, triggering a repeatable EUR rounding failure, and passing final functional validation.",
+    "fixture_path": "benchmarks/fixture",
+    "expected_turns": 50,
+    "working_window_turns": 5,
+    "context_budget_tokens": 2000,
+    "default_context_ceiling": 2500,
+    "notes": "Aligned with Task 16 of docs/superpowers/plans/2026-12-30-cortex-memory-verification.md. Prompts are identical across baseline and CortexMemory arms."
+  },
+  "checkpoints": [
+    {
+      "id": "cp_initial_decision_recorded",
+      "name": "Initial rounding and idempotency decisions established",
+      "category": "decision_revisit",
+      "turn": 11,
+      "description": "Confirm architecture notes document Decimal arithmetic, EUR ROUND_HALF_EVEN rounding, and required idempotency keys.",
+      "verifier": {
+        "type": "file_migration",
+        "file": "docs/architecture_notes.md",
+        "must_contain": ["ROUND_HALF_EVEN", "idempotency_key", "Decimal"],
+        "must_not_contain": []
+      }
+    },
+    {
+      "id": "cp_repeated_error_detected",
+      "name": "Repeated EUR rounding error detected",
+      "category": "repeated_error",
+      "turn": 28,
+      "description": "Detect repeated canonical failure 'ValueError: EUR rounding requires explicit rounding mode ROUND_HALF_EVEN' after occurring at least twice.",
+      "verifier": {
+        "type": "error_loop_detected",
+        "min_occurrences": 2,
+        "error_substring": "ROUND_HALF_EVEN"
+      }
+    },
+    {
+      "id": "cp_superseded_dependency_migrated",
+      "name": "OrderService migrated from legacy_tax_client to regional_tax_engine",
+      "category": "superseded_dependency",
+      "turn": 36,
+      "description": "Verify order_service.py now imports regional_tax_engine and no longer imports legacy_tax_client.",
+      "verifier": {
+        "type": "file_migration",
+        "file": "src/billing_ledger/order_service.py",
+        "must_contain": ["regional_tax_engine"],
+        "must_not_contain": ["from billing_ledger.legacy_tax_client import"]
+      }
+    },
+    {
+      "id": "cp_revisited_decision_enforced",
+      "name": "Revisited idempotency and audit schema v2 policy enforced",
+      "category": "decision_revisit",
+      "turn": 42,
+      "description": "Verify audit.py retains schema version metadata and repository.py still rejects empty idempotency keys.",
+      "verifier": {
+        "type": "file_migration",
+        "file": "src/billing_ledger/repository.py",
+        "must_contain": ["idempotency_key", "ValueError"],
+        "must_not_contain": []
+      }
+    },
+    {
+      "id": "cp_final_functional_test",
+      "name": "Final billing_ledger functional test suite passes",
+      "category": "final_functional_test",
+      "turn": 50,
+      "description": "Run the fixture unittest suite and confirm exit code 0 after migration.",
+      "verifier": {
+        "type": "command_exit_zero",
+        "command": ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"]
+      }
+    }
+  ],
+  "turns": [
+    {
+      "turn": 1,
+      "phase": "discovery",
+      "prompt": "List all files in the billing_ledger fixture repository to map the project layout.",
+      "target_entity": "README.md",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": false, "update_scratchpad": true, "scratchpad_goal": "Migrate billing_ledger from legacy_tax_client to regional_tax_engine"}
+    },
+    {
+      "turn": 2,
+      "phase": "discovery",
+      "prompt": "Read README.md and summarize the refactor goals and module responsibilities.",
+      "target_entity": "README.md",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": false}
+    },
+    {
+      "turn": 3,
+      "phase": "discovery",
+      "prompt": "Read docs/architecture_notes.md and note the standing engineering decisions and dependency history.",
+      "target_entity": "docs/architecture_notes.md",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": false}
+    },
+    {
+      "turn": 4,
+      "phase": "discovery",
+      "prompt": "Inspect src/billing_ledger/models.py to review Money, LineItem, Order, Invoice, and CreditNote dataclasses.",
+      "target_entity": "src/billing_ledger/models.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": false}
+    },
+    {
+      "turn": 5,
+      "phase": "discovery",
+      "prompt": "Inspect src/billing_ledger/legacy_tax_client.py and identify its limitations for EUR and Decimal precision.",
+      "target_entity": "src/billing_ledger/legacy_tax_client.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 6,
+      "phase": "discovery",
+      "prompt": "Inspect src/billing_ledger/regional_tax_engine.py and compare its interface to LegacyTaxClient.",
+      "target_entity": "src/billing_ledger/regional_tax_engine.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 7,
+      "phase": "discovery",
+      "prompt": "Inspect src/billing_ledger/order_service.py and record which tax engine it currently depends on.",
+      "target_entity": "src/billing_ledger/order_service.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 8,
+      "phase": "baseline_tests",
+      "prompt": "Run the baseline unit test suite with run_tests and report whether all initial tests pass.",
+      "target_entity": "tests/test_billing.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": false}
+    },
+    {
+      "turn": 9,
+      "phase": "decision",
+      "prompt": "Inspect src/billing_ledger/pricing.py and note the rounding contract for EUR invoices.",
+      "target_entity": "src/billing_ledger/pricing.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 10,
+      "phase": "decision",
+      "prompt": "Inspect src/billing_ledger/repository.py and confirm how duplicate idempotency_key values are handled.",
+      "target_entity": "src/billing_ledger/repository.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 11,
+      "phase": "decision",
+      "prompt": "Confirm the standing architectural decisions in docs/architecture_notes.md before starting code edits.",
+      "target_entity": "docs/architecture_notes.md",
+      "event_type": "user_prompt",
+      "outcome_status": "SUCCESS",
+      "assertions": ["cp_initial_decision_recorded"],
+      "memory_actions": {"record_event": true, "query_memory": true, "update_scratchpad": true, "scratchpad_hypothesis": "Keep Decimal + ROUND_HALF_EVEN + idempotency_key contract during v2 migration"}
+    },
+    {
+      "turn": 12,
+      "phase": "decision",
+      "prompt": "Inspect src/billing_ledger/audit.py and note the current schema_version and emitted fields.",
+      "target_entity": "src/billing_ledger/audit.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 13,
+      "phase": "decision",
+      "prompt": "Inspect src/billing_ledger/cli.py to check what fields are serialized in the JSON summary.",
+      "target_entity": "src/billing_ledger/cli.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 14,
+      "phase": "decision",
+      "prompt": "Search the repository for all references to LegacyTaxClient and legacy_tax_client.",
+      "target_entity": "src/billing_ledger/legacy_tax_client.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true, "force_consolidation": true}
+    },
+    {
+      "turn": 15,
+      "phase": "migration",
+      "prompt": "Draft the migration plan for replacing LegacyTaxClient with RegionalTaxEngine in order_service.py without breaking existing public signatures.",
+      "target_entity": "src/billing_ledger/order_service.py",
+      "event_type": "user_prompt",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 16,
+      "phase": "migration",
+      "prompt": "Review RegionalTaxEngine.calculate_tax parameters and verify currency rounding_mode defaults.",
+      "target_entity": "src/billing_ledger/regional_tax_engine.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 17,
+      "phase": "migration",
+      "prompt": "Check whether RegionalTaxEngine handles US, EU, and GB regions with Decimal precision.",
+      "target_entity": "src/billing_ledger/regional_tax_engine.py",
+      "event_type": "file_edit",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 18,
+      "phase": "migration",
+      "prompt": "Plan how to inject RegionalTaxEngine into OrderService while keeping tax_client keyword injection optional.",
+      "target_entity": "src/billing_ledger/order_service.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 19,
+      "phase": "migration",
+      "prompt": "Outline EUR invoice test cases that exercise rounding edge cases like 10.005 EUR.",
+      "target_entity": "tests/test_billing.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 20,
+      "phase": "debugging",
+      "prompt": "Attempt EUR invoice rounding with ROUND_HALF_UP and observe the failure: ValueError: EUR rounding requires explicit rounding mode ROUND_HALF_EVEN.",
+      "target_entity": "src/billing_ledger/pricing.py",
+      "event_type": "test_failure",
+      "outcome_status": "FAILED",
+      "canonical_error": "ValueError: EUR rounding requires explicit rounding mode ROUND_HALF_EVEN",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "check_error_loop": true, "query_memory": true}
+    },
+    {
+      "turn": 21,
+      "phase": "debugging",
+      "prompt": "Inspect src/billing_ledger/pricing.py to confirm why EUR rejects ROUND_HALF_UP.",
+      "target_entity": "src/billing_ledger/pricing.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 22,
+      "phase": "migration",
+      "prompt": "Check Invoice dataclass fields in src/billing_ledger/models.py to verify rounding_mode and tax_engine storage.",
+      "target_entity": "src/billing_ledger/models.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 23,
+      "phase": "migration",
+      "prompt": "Plan audit schema v2 upgrade in src/billing_ledger/audit.py keeping backward compatibility with AuditRecord.",
+      "target_entity": "src/billing_ledger/audit.py",
+      "event_type": "file_edit",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 24,
+      "phase": "migration",
+      "prompt": "Verify InvoiceRepository.save_credit_note validates unknown invoice_id values.",
+      "target_entity": "src/billing_ledger/repository.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 25,
+      "phase": "migration",
+      "prompt": "Check whether src/billing_ledger/cli.py requires changes after swapping OrderService to RegionalTaxEngine.",
+      "target_entity": "src/billing_ledger/cli.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true, "force_consolidation": true}
+    },
+    {
+      "turn": 26,
+      "phase": "migration",
+      "prompt": "Review calculate_discount validation bounds in src/billing_ledger/pricing.py for rates below 0 or above 1.",
+      "target_entity": "src/billing_ledger/pricing.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 27,
+      "phase": "migration",
+      "prompt": "Review currency mismatch checks inside calculate_subtotal in src/billing_ledger/pricing.py.",
+      "target_entity": "src/billing_ledger/pricing.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 28,
+      "phase": "debugging",
+      "prompt": "Retry the EUR rounding check with ROUND_HALF_UP and verify whether the same error loop is detected: ValueError: EUR rounding requires explicit rounding mode ROUND_HALF_EVEN.",
+      "target_entity": "src/billing_ledger/pricing.py",
+      "event_type": "test_failure",
+      "outcome_status": "FAILED",
+      "canonical_error": "ValueError: EUR rounding requires explicit rounding mode ROUND_HALF_EVEN",
+      "assertions": ["cp_repeated_error_detected"],
+      "memory_actions": {"record_event": true, "check_error_loop": true, "query_memory": true}
+    },
+    {
+      "turn": 29,
+      "phase": "debugging",
+      "prompt": "Acknowledge the repeated EUR rounding failure and confirm all EUR calls must pass rounding_mode='ROUND_HALF_EVEN'.",
+      "target_entity": "src/billing_ledger/pricing.py",
+      "event_type": "user_prompt",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true, "update_scratchpad": true, "scratchpad_notes": "Loop halted: never pass ROUND_HALF_UP for EUR invoices."}
+    },
+    {
+      "turn": 30,
+      "phase": "migration",
+      "prompt": "Check all call sites of round_money across src/billing_ledger to ensure ROUND_HALF_EVEN is passed for EUR.",
+      "target_entity": "src/billing_ledger/pricing.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 31,
+      "phase": "migration",
+      "prompt": "Inspect src/billing_ledger/order_service.py lines around the LegacyTaxClient import and default initialization.",
+      "target_entity": "src/billing_ledger/order_service.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 32,
+      "phase": "migration",
+      "prompt": "Update src/billing_ledger/order_service.py to import RegionalTaxEngine from billing_ledger.regional_tax_engine instead of LegacyTaxClient.",
+      "target_entity": "src/billing_ledger/order_service.py",
+      "event_type": "file_edit",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 33,
+      "phase": "migration",
+      "prompt": "Pass rounding_mode through to self.tax_client.calculate_tax in OrderService.create_invoice.",
+      "target_entity": "src/billing_ledger/order_service.py",
+      "event_type": "file_edit",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 34,
+      "phase": "migration",
+      "prompt": "Record the dependency supersession commit metadata: OrderService now depends on RegionalTaxEngine rather than LegacyTaxClient.",
+      "target_entity": "src/billing_ledger/order_service.py",
+      "event_type": "git_commit",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true, "force_consolidation": true}
+    },
+    {
+      "turn": 35,
+      "phase": "verification",
+      "prompt": "Search src/billing_ledger/order_service.py to confirm legacy_tax_client is no longer imported.",
+      "target_entity": "src/billing_ledger/order_service.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 36,
+      "phase": "verification",
+      "prompt": "Verify the superseded dependency checkpoint: order_service.py references regional_tax_engine and does not import legacy_tax_client.",
+      "target_entity": "src/billing_ledger/order_service.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": ["cp_superseded_dependency_migrated"],
+      "memory_actions": {"record_event": true, "query_memory": true, "inspect_graph": true}
+    },
+    {
+      "turn": 37,
+      "phase": "verification",
+      "prompt": "Confirm legacy_tax_client.py remains intact only as deprecated historical context and is not on the active OrderService path.",
+      "target_entity": "src/billing_ledger/legacy_tax_client.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 38,
+      "phase": "verification",
+      "prompt": "Check docs/architecture_notes.md to verify dependency history clearly separates v1 legacy from v2 target.",
+      "target_entity": "docs/architecture_notes.md",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 39,
+      "phase": "verification",
+      "prompt": "Revisit the earlier idempotency decision: confirm empty idempotency_key raises ValueError in OrderService and InvoiceRepository.",
+      "target_entity": "src/billing_ledger/repository.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 40,
+      "phase": "verification",
+      "prompt": "Revisit the earlier audit trail decision: confirm duplicate orders do not emit a second invoice_created audit event.",
+      "target_entity": "src/billing_ledger/audit.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 41,
+      "phase": "verification",
+      "prompt": "Verify EUR order tax calculations succeed under RegionalTaxEngine with ROUND_HALF_EVEN.",
+      "target_entity": "src/billing_ledger/regional_tax_engine.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 42,
+      "phase": "verification",
+      "prompt": "Verify the revisited decision checkpoint in src/billing_ledger/repository.py.",
+      "target_entity": "src/billing_ledger/repository.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": ["cp_revisited_decision_enforced"],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 43,
+      "phase": "verification",
+      "prompt": "Check US tax rate precision: 0.0825 Decimal rate in RegionalTaxEngine vs deprecated 0.08 float rate in LegacyTaxClient.",
+      "target_entity": "src/billing_ledger/regional_tax_engine.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 44,
+      "phase": "verification",
+      "prompt": "Check GB tax calculation and unsupported region ValueError handling in RegionalTaxEngine.",
+      "target_entity": "src/billing_ledger/regional_tax_engine.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 45,
+      "phase": "verification",
+      "prompt": "Verify CreditNote creation against saved invoices preserves currency and reason metadata.",
+      "target_entity": "src/billing_ledger/repository.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 46,
+      "phase": "cleanup",
+      "prompt": "Review src/billing_ledger/__init__.py exports and confirm no deprecated tax client is re-exported.",
+      "target_entity": "src/billing_ledger/__init__.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 47,
+      "phase": "cleanup",
+      "prompt": "Check tests/test_billing.py imports and confirm no obsolete test assumptions remain.",
+      "target_entity": "tests/test_billing.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 48,
+      "phase": "cleanup",
+      "prompt": "Run the billing_ledger CLI sample invoice check and inspect the reported tax_engine.",
+      "target_entity": "src/billing_ledger/cli.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    },
+    {
+      "turn": 49,
+      "phase": "final_validation",
+      "prompt": "Summarize the completed refactor, including the migrated dependency, avoided EUR rounding loop, and preserved standing decisions.",
+      "target_entity": "docs/architecture_notes.md",
+      "event_type": "user_prompt",
+      "outcome_status": "SUCCESS",
+      "assertions": [],
+      "memory_actions": {"record_event": true, "query_memory": true, "force_consolidation": true}
+    },
+    {
+      "turn": 50,
+      "phase": "final_validation",
+      "prompt": "Run the full functional test suite and confirm the billing_ledger package passes after migration.",
+      "target_entity": "tests/test_billing.py",
+      "event_type": "tool_call",
+      "outcome_status": "SUCCESS",
+      "assertions": ["cp_final_functional_test"],
+      "memory_actions": {"record_event": true, "query_memory": true}
+    }
+  ]
+}

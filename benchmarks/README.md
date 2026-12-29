@@ -1,0 +1,114 @@
+# CortexMemory Paired 50-Turn Refactor Benchmark
+
+This directory defines a reproducible, paired benchmark comparing a **baseline agent** (retaining its full running conversation history) against a **CortexMemory agent** (capped working window plus MCP recall and episodic recording) on a synthetic 50-turn refactoring workload.
+
+> **Status: Live benchmark execution pending.**
+> Only fake-backed unit tests and offline configuration validation (`--validate-only`) have been run in this branch. No live LLM API calls were executed, and no production repository source or secrets are included in the fixture.
+> Any quantitative savings currently cited in the repository root `README.md` (e.g., ~82.2% cumulative token reduction, ~75% p95 latency reduction) are **design estimates** from `intent/memory_architecture_deep_dive.md`, not measured benchmark results.
+
+## Directory Layout
+
+- `benchmarks/fixture/`: Self-contained, stdlib-only `billing_ledger` synthetic repository.
+  - Starts with `OrderService` depending on `LegacyTaxClient` (`legacy_tax_client.py`).
+  - Target v2 engine is `RegionalTaxEngine` (`regional_tax_engine.py`), using `Decimal` and `ROUND_HALF_EVEN`.
+  - Contains a repeatable `EUR` rounding error trap (`ValueError: EUR rounding requires explicit rounding mode ROUND_HALF_EVEN`).
+  - Includes standing decisions (`Decimal` precision, required `idempotency_key`, structured `AuditLog`).
+  - Baseline unit tests run offline via `python3 -m unittest discover -s tests -v`.
+- `benchmarks/scenarios/refactor_50_turns.json`: 50 strictly ordered turns with verifiable checkpoints for:
+  - Initial standing decisions (`cp_initial_decision_recorded`, turn 11)
+  - Repeated error loop detection (`cp_repeated_error_detected`, turn 28)
+  - Superseded dependency migration (`cp_superseded_dependency_migrated`, turn 36)
+  - Revisited idempotency decision (`cp_revisited_decision_enforced`, turn 42)
+  - Final functional test suite (`cp_final_functional_test`, turn 50)
+- `benchmarks/run_refactor.py`: Paired runner CLI, sandboxed repo tools, MCP stdio adapter, checkpoint verifiers, paired summarizer, and sanitizer.
+- `tests/unit/test_refactor_benchmark.py`: Offline fake-backed unit tests verifying scenario structure, paired reduction math, exclusion of failed/missing runs, arm alternation, workspace isolation, consolidation accounting, percentile math, and sanitization.
+
+## Reproducible Commands
+
+### 1. Offline verification (no Docker, no API keys)
+
+```bash
+uv run pytest tests/unit/test_refactor_benchmark.py -q
+```
+
+Validate the scenario, fixture revision hash, and protocol metadata without calling a live model:
+
+```bash
+uv run python benchmarks/run_refactor.py \
+  --scenario benchmarks/scenarios/refactor_50_turns.json \
+  --model MODEL \
+  --repetitions 3 \
+  --output benchmarks/results/validated.json \
+  --validate-only
+```
+
+### 2. Live paired benchmark (requires Docker stores + explicit model credentials)
+
+Start PostgreSQL 16 and Neo4j 5.26 and configure your chosen provider credentials (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`) plus optional consolidation settings (`CORTEX_LLM_PROVIDER`, `CORTEX_LLM_MODEL`, `CORTEX_LLM_API_KEY`).
+
+```bash
+docker compose -f docker/docker-compose.yml up -d
+
+uv run python benchmarks/run_refactor.py \
+  --scenario benchmarks/scenarios/refactor_50_turns.json \
+  --model MODEL \
+  --repetitions 3 \
+  --output benchmarks/results/raw_run.json \
+  --sanitize-summary-out benchmarks/results/sanitized_summary.json
+```
+
+Keep raw run outputs local (do not commit raw responses, diffs, or workspace logs). Publish only sanitized aggregates in this file.
+
+Optional reproducibility flags:
+- `--provider anthropic|openai` (default: `anthropic`)
+- `--consolidation-provider disabled|anthropic|openai` and `--consolidation-model ID`
+- `--cache-accounting-mode inclusive|additive` (defaults: `additive` for Anthropic, `inclusive` for OpenAI)
+- `--pricing-json PATH` (maps model IDs to `input_per_mtok`, `cached_input_per_mtok`, `output_per_mtok`)
+- `--max-turns N` (enforces the exact same turn limit in both arms)
+- `--working-window-turns 5` (matches `WorkingMemoryManager`)
+- `--memory-max-tokens 2000` and `--context-budget-ceiling 2500` (matches `CortexConfig` / MCP recall cap)
+- `--seed INT` and `--config-id LABEL`
+
+## Experimental Protocol
+
+1. **Paired Design & Arm Alternation:** Odd pairs (`pair_id` 1, 3, 5, ...) run `["baseline", "cortex"]`; even pairs (`pair_id` 2, 4, 6, ...) run `["cortex", "baseline"]`.
+2. **Fresh Workspaces & Namespaces:** Every `(pair_id, arm)` run receives a fresh copy of `benchmarks/fixture/` and a unique `session_id` / `memory_namespace`.
+3. **Identical Conditions:** Both arms receive identical repo tools (`list_files`, `read_file`, `write_file`, `edit_file`, `search_text`, `run_tests`, sandboxed to the run workspace), identical scripted prompts in the exact same order, identical model ID, temperature (`0.0`), max output tokens, timeout, and turn limit.
+4. **History Difference Under Test:**
+   - **Baseline:** retains full running turn history.
+   - **CortexMemory:** retains the documented working window (last 5 turns) plus MCP recall (`cortex_query_memory`), logs episodes (`cortex_record_event`), updates scratchpad (`cortex_update_scratchpad`), checks error loops (`cortex_check_error_loop`), and invokes consolidation (`cortex_force_consolidation`) at scenario checkpoints.
+5. **MCP Compatibility:** `StdioMcpMemoryClient` inspects the connected server's tool schemas at initialization and passes optional post-integration arguments (`temporal_point` on `cortex_query_memory`, `session_id` on `cortex_force_consolidation`) when supported.
+6. **Cold-Start Labeling:** The first run of each arm is labeled `cold_start: true` (and `cold_start: true` on turn 1). Subsequent pairs are labeled `cold_start: false`.
+
+## Metric Definitions
+
+All definitions are embedded verbatim in every output JSON under `definitions` and apply identically to both arms:
+
+- **Percentile Method:** `linear_interpolation_r7` (NIST/R type 7 linear interpolation over sorted observations). Returns `null` when no observations exist.
+- **Cache Accounting Mode:**
+  - `inclusive` (e.g., OpenAI): `input_tokens` is provider-reported total prompt tokens including cached tokens; `cache_read_input_tokens` is reported separately as a subset.
+  - `additive` (e.g., Anthropic): `input_tokens` is provider-reported uncached prompt tokens; effective prompt tokens equal `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`. If cache reporting differs asymmetrically between arms in a pair, the pair is excluded with `asymmetric_cache_accounting`.
+- **Consolidation Usage:** Recorded separately under `consolidation` (`model`, `provider`, `input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `events_consolidated`, `graph_mutations`, `calls`, `latency_ms`, `cost_usd`). Both `hot_path_input_token_reduction_pct` (turn prompts only) and `input_token_reduction_pct` (including consolidation input tokens) are reported.
+- **Latency Metrics:**
+  - `ttft_ms`: monotonic wall-clock ms from request dispatch to first streamed token (`null` when non-streaming or unobserved).
+  - `latency_ms`: monotonic wall-clock ms from turn dispatch to turn completion including in-turn repo tool calls.
+  - `event_ingestion_latency_ms`: wall-clock ms for `cortex_record_event` (CortexMemory arm).
+  - `memory_query_latency_ms`: wall-clock ms for `cortex_query_memory` (CortexMemory arm).
+- **Exclusion Policy:** A pair is marked `comparable: false` with explicit `exclusion_reasons` (and excluded from reduction aggregates) if either arm is missing, failed, incomplete, has any failed turn, lacks `input_tokens`, has asymmetric cache reporting (`additive` mode), or ran consolidation with a configured model without reporting consolidation token counts. Failed and missing runs are never coerced to zero tokens or presented as gains.
+
+## Sanitized Aggregate Results
+
+| Metric | Value | Notes |
+| --- | --- | --- |
+| Status | **Pending live execution** | Harness, fixture, scenario, and fake-backed tests implemented only |
+| Model / Config ID | Pending | Supply via `--model` and `--config-id` |
+| Consolidation Model / Provider | Pending | Supply via `--consolidation-model` and `--consolidation-provider` |
+| Fixture Revision (SHA-256) | Computed at runtime | Stored under `metadata.fixture_revision` |
+| Repetitions (Matched Pairs) | Pending (default `3`) | Alternate arm order across pairs |
+| Percentile Method | `linear_interpolation_r7` | Shared across all latency summaries |
+| Baseline vs. CortexMemory Input Tokens | Pending | Report hot-path and total-with-consolidation separately |
+| Turn Latency p50 / p95 | Pending | End-to-end wall-clock ms |
+| TTFT p50 / p95 | Pending | Reported when streaming exposes first token |
+| Event Ingestion Latency p50 / p95 | Pending | `cortex_record_event` wall-clock ms |
+| Checkpoint Pass Rates | Pending | Reported overall and per category |
+| Failed / Excluded Pairs | Pending | Must be reported alongside any aggregates |
