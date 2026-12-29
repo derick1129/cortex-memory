@@ -59,12 +59,6 @@ EMBEDDING_TEXT_FIELDS: tuple[str, ...] = (
 )
 
 
-def _validate_positive_int(value: Any, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError(f"{name} must be a positive integer, got {value!r}.")
-    return value
-
-
 def _validate_positive_timeout(timeout_seconds: Any) -> float:
     if (
         isinstance(timeout_seconds, bool)
